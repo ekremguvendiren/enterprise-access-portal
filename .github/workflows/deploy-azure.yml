@@ -1,0 +1,48 @@
+name: Azure App Service dağıtımı
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: access-request-portal-demo
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      AZURE_WEBAPP_NAME: access-request-portal-demo
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Uygulamayı doğrula ve paketle
+        run: |
+          python -m pip install -r requirements.txt
+          PORTAL_DB_PATH="$RUNNER_TEMP/portal-smoke.db" python -c 'from app import app; assert app.test_client().get("/health").status_code == 200'
+          zip "$RUNNER_TEMP/portal.zip" app.py requirements.txt
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Linux çalışma ortamını yapılandır
+        run: |
+          az webapp config set --resource-group "$AZURE_RESOURCE_GROUP" --name "$AZURE_WEBAPP_NAME" \
+            --linux-fx-version 'PYTHON|3.11' \
+            --startup-file 'gunicorn --bind 0.0.0.0:8000 --workers 2 --timeout 60 app:app' \
+            --output none
+          az webapp config appsettings set --resource-group "$AZURE_RESOURCE_GROUP" --name "$AZURE_WEBAPP_NAME" \
+            --settings SCM_DO_BUILD_DURING_DEPLOYMENT=true --output none
+      - name: Azure App Service'e dağıt
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ env.AZURE_WEBAPP_NAME }}
+          package: ${{ runner.temp }}/portal.zip
