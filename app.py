@@ -28,6 +28,8 @@ from functools import cache, wraps
 from threading import Lock
 from typing import Any
 
+from werkzeug.exceptions import ServiceUnavailable
+
 from flask import (
     Flask,
     Response,
@@ -383,6 +385,8 @@ TURKISH_TEXT = {
     "Security verification failed. Refresh the page and try again.": "Güvenlik doğrulaması başarısız oldu. Sayfayı yenileyip tekrar deneyin.",
     "This action requires the approver role.": "Bu işlem için onay yetkisi gerekir.",
     "Azure SQL is temporarily unavailable.": "Azure SQL geçici olarak kullanılamıyor.",
+    "The database may be starting. Wait a few seconds and open the requests page again.": "Veritabanı başlatılıyor olabilir. Birkaç saniye bekleyip talepler sayfasını tekrar açın.",
+    "Back to requests": "Taleplere dön",
     "Enter a resource, subscription, or Entra ID group name.": "Bir kaynak, abonelik veya Entra ID grup adı girin.",
     "Enter a business justification of at least 10 characters.": "En az 10 karakterlik iş gerekçesi girin.",
     "Request {code} submitted. Teams delivery: {status}.": "{code} numaralı talep gönderildi. Teams teslim durumu: {status}.",
@@ -500,6 +504,29 @@ class MssqlRows:
         self.cursor.close()
 
 
+class AzureSqlUnavailable(ServiceUnavailable):
+    """The app could not open an Azure SQL connection."""
+
+
+_SQL_CONNECT_DELAYS = (0, 5, 10, 20, 20)
+
+
+def _connect_azure_sql(connect, driver_error):
+    for index, delay in enumerate(_SQL_CONNECT_DELAYS):
+        if delay:
+            time.sleep(delay)
+        try:
+            return connect()
+        except driver_error as exc:
+            message = str(exc).casefold()
+            resuming = bool(re.search(r"\b40613\b", message)) or (
+                "is not currently available" in message and "retry the connection" in message
+            )
+            if not resuming or index == len(_SQL_CONNECT_DELAYS) - 1:
+                logger.warning("Azure SQL connection unavailable (resume retry: %s).", resuming)
+                raise AzureSqlUnavailable() from None
+
+
 class AzureSqlConnection:
     def __init__(self):
         if SQL_MANAGED_IDENTITY:
@@ -510,23 +537,29 @@ class AzureSqlConnection:
                 raise ValueError("Managed identity requires the Azure SQL server hostname.")
             if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", database):
                 raise ValueError("Invalid Azure SQL database name.")
-            self.connection = mssql_python.connect(
+            connection_string = (
                 f"Server=tcp:{server},1433;Database={database};Authentication=ActiveDirectoryMSI;"
-                "Encrypt=Yes;TrustServerCertificate=No;",
-                timeout=60,
+                "Encrypt=Yes;TrustServerCertificate=No;"
+            )
+            self.connection = _connect_azure_sql(
+                lambda: mssql_python.connect(connection_string, timeout=15),
+                mssql_python.Error,
             )
             return
 
         import pymssql
 
-        self.connection = pymssql.connect(
-            **AZURE_SQL_SETTINGS,
-            encryption="require",
-            tds_version="7.4",
-            charset="UTF-8",
-            login_timeout=8,
-            timeout=15,
-            as_dict=True,
+        self.connection = _connect_azure_sql(
+            lambda: pymssql.connect(
+                **AZURE_SQL_SETTINGS,
+                encryption="require",
+                tds_version="7.4",
+                charset="UTF-8",
+                login_timeout=8,
+                timeout=15,
+                as_dict=True,
+            ),
+            pymssql.Error,
         )
 
     def execute(self, sql: str, params: tuple = ()):
@@ -1169,7 +1202,24 @@ else:
 @app.before_request
 def check_database_startup():
     if request.environ.get("portal.db_unavailable") and request.endpoint != "health":
-        abort(503, description=tr("Azure SQL is temporarily unavailable."))
+        raise AzureSqlUnavailable()
+
+
+@app.errorhandler(AzureSqlUnavailable)
+def azure_sql_unavailable(_error):
+    response = Response(render_template_string(
+        """<!doctype html>
+        <html lang="{{ locale }}"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+        <title>{{ title }}</title>
+        <main><h1>{{ title }}</h1><p>{{ guidance }}</p><a href="{{ url_for('index') }}">{{ retry }}</a></main>
+        </html>""",
+        locale=_locale(),
+        title=tr("Azure SQL is temporarily unavailable."),
+        guidance=tr("The database may be starting. Wait a few seconds and open the requests page again."),
+        retry=tr("Back to requests"),
+    ), status=503, mimetype="text/html")
+    response.headers["Retry-After"] = "10"
+    return response
 
 
 # ---------------------------------------------------------------------------

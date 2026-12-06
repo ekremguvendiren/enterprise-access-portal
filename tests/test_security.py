@@ -4,7 +4,7 @@ import os
 import re
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 _test_db = tempfile.TemporaryDirectory()
 os.environ["PORTAL_DB_PATH"] = os.path.join(_test_db.name, "test.db")
@@ -64,6 +64,36 @@ class PortalSecurityTests(unittest.TestCase):
         self.assertIn(b"Audit timeline", detail.data)
         self.assertIn(b"Approved", detail.data)
         self.assertEqual(self.client.get("/audit/export/json", headers=identity("x@example.test", "Requester")).status_code, 403)
+
+    def test_sql_resume_retries_only_connection_open(self):
+        class DriverError(Exception):
+            pass
+
+        connection = object()
+        open_connection = Mock(side_effect=[
+            DriverError("40613"),
+            DriverError("Database is not currently available. Please retry the connection later."),
+            connection,
+        ])
+        with patch.object(portal.time, "sleep") as sleep:
+            self.assertIs(portal._connect_azure_sql(open_connection, DriverError), connection)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [5, 10])
+
+        unrelated = Mock(side_effect=DriverError("Login failed"))
+        with self.assertRaises(portal.AzureSqlUnavailable), patch.object(portal.time, "sleep") as sleep:
+            portal._connect_azure_sql(unrelated, DriverError)
+        unrelated.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_azure_sql_outage_response(self):
+        with patch.object(portal, "get_db", side_effect=portal.AzureSqlUnavailable):
+            response = self.client.get("/", headers=self.reviewer)
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.headers["Retry-After"], "10")
+            self.assertIn(b"Back to requests", response.data)
+            health = self.client.get("/health")
+            self.assertEqual(health.status_code, 503)
+            self.assertEqual(health.json["database"]["status"], "error")
 
     def test_hosted_identity_and_response_headers(self):
         with patch.dict(os.environ, {"WEBSITE_SITE_NAME": "demo"}):
