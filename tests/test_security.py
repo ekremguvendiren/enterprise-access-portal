@@ -95,6 +95,17 @@ class PortalSecurityTests(unittest.TestCase):
             self.assertEqual(health.status_code, 503)
             self.assertEqual(health.json["database"]["status"], "error")
 
+    def test_theme_switch_preserves_session_and_csrf(self):
+        page = self.client.get("/", headers=self.reviewer)
+        for theme in ("dark", "light"):
+            update = self.client.post("/preferences", headers=self.reviewer, data={
+                "csrf_token": csrf(page), "theme": theme, "locale": "tr", "tab": "requests",
+            }, follow_redirects=True)
+            self.assertEqual(update.status_code, 200)
+            self.assertIn(f'data-theme="{theme}"'.encode(), update.data)
+            self.assertIn(b'lang="tr"', update.data)
+            page = update
+
     def test_hosted_identity_and_response_headers(self):
         with patch.dict(os.environ, {"WEBSITE_SITE_NAME": "demo"}):
             self.assertEqual(self.client.get("/").status_code, 401)
@@ -103,6 +114,7 @@ class PortalSecurityTests(unittest.TestCase):
         response = self.client.get("/", headers=self.reviewer)
         self.assertEqual(response.headers["Cache-Control"], "no-store")
         self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+        self.assertEqual(response.headers["Referrer-Policy"], "same-origin")
         csp = response.headers["Content-Security-Policy"]
         nonce = re.search(r"script-src 'nonce-([^']+)'", csp)[1]
         self.assertEqual(set(re.findall(rb'<script nonce="([^"]+)">', response.data)), {nonce.encode()})
