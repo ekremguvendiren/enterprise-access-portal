@@ -44,7 +44,7 @@ The GitHub Actions workflow deploys pushes to `main` to the Linux App Service `a
 | Setting | Purpose |
 | --- | --- |
 | `PORTAL_AUTH_MODE` | Set to `entra` after granting the required Entra app roles. The portal then requires a recognized role from the authenticated Easy Auth principal. |
-| `AZURE_SQL_AUTH` | Set to `managed-identity` with `AZURE_SQL_SERVER` and `AZURE_SQL_DATABASE` to use the App Service system-assigned identity. |
+| `AZURE_SQL_AUTH` | Set to `managed-identity` with `AZURE_SQL_SERVER` and `AZURE_SQL_DATABASE` to use the App Service system-assigned identity. Provision the schema with a database administrator before switching; the runtime identity only needs scoped data permissions. |
 | `PORTAL_SMTP_USER`, `PORTAL_SMTP_PASSWORD`, `PORTAL_EMAIL_TO` | Optional personal email delivery via Gmail SMTP with required TLS and a sender app password. Add the values in App Service settings. The message contains only a request ID, event status, and portal link. |
 | `APPLICATIONINSIGHTS_CONNECTION_STRING` | Optional Azure Monitor custom metrics. Metrics contain endpoint and status class, without identities, request bodies, or database credentials. |
 | `APPROVER_EMAILS` | Comma- or semicolon-separated Entra account names allowed to review and export requests. |

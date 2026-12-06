@@ -24,7 +24,7 @@ from statistics import median
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from functools import wraps
+from functools import cache, wraps
 from threading import Lock
 from typing import Any
 
@@ -467,6 +467,14 @@ def _open_sqlite_connection() -> sqlite3.Connection:
     return conn
 
 
+@cache
+def _managed_identity_driver():
+    import mssql_python
+
+    mssql_python.pooling(enabled=False)
+    return mssql_python
+
+
 class MssqlRows:
     def __init__(self, cursor):
         self.cursor = cursor
@@ -495,8 +503,7 @@ class MssqlRows:
 class AzureSqlConnection:
     def __init__(self):
         if SQL_MANAGED_IDENTITY:
-            import mssql_python
-
+            mssql_python = _managed_identity_driver()
             server = AZURE_SQL_SETTINGS["server"]
             database = AZURE_SQL_SETTINGS["database"]
             if not re.fullmatch(r"[a-zA-Z0-9-]+\.database\.windows\.net", server):
@@ -1040,6 +1047,12 @@ def init_db_and_secret() -> str:
 def _init_azure_schema() -> str:
     db = AzureSqlConnection()
     try:
+        if SQL_MANAGED_IDENTITY:
+            # Azure administrators apply schema changes separately from the runtime identity.
+            row = db.execute("SELECT value FROM dbo.portal_meta WHERE [key] = 'session_secret'").fetchone()
+            if not row:
+                raise RuntimeError("Provision the Azure SQL schema and session metadata first.")
+            return row["value"]
         # Serialize schema initialization and session secret creation across workers.
         schema = db.execute("""
             SET XACT_ABORT ON;
