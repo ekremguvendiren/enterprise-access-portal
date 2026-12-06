@@ -1144,6 +1144,13 @@ else:
     def azure_wsgi_app(environ, start_response):
         global azure_schema_ready
         environ["portal.db_started"] = time.perf_counter()
+        if (
+            os.environ.get("WEBSITE_SITE_NAME")
+            and environ.get("PATH_INFO") != "/health"
+            and not environ.get("HTTP_X_MS_CLIENT_PRINCIPAL_NAME")
+        ):
+            # App Service warms the container before authenticated traffic arrives.
+            return flask_wsgi_app(environ, start_response)
         if not azure_schema_ready:
             with azure_init_lock:
                 if not azure_schema_ready:
