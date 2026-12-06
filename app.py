@@ -31,6 +31,7 @@ from flask import (
     abort,
     flash,
     g,
+    has_request_context,
     jsonify,
     redirect,
     render_template_string,
@@ -150,9 +151,11 @@ def _request_view(row) -> dict[str, Any]:
 def _event_view(row) -> dict[str, Any]:
     event = dict(row)
     event["event_type"] = LEGACY_EVENTS.get(event["event_type"], event["event_type"])
-    event["event_label"] = EVENT_LABELS.get(event["event_type"], event["event_type"])
+    event["event_label"] = tr(EVENT_LABELS.get(event["event_type"], event["event_type"]))
     title, separator, suffix = event["webhook_status"].partition(" (")
     event["webhook_status"] = LEGACY_WEBHOOK_STATUS.get(title, title) + separator + suffix
+    event["webhook_label"] = _webhook_label(event["webhook_status"])
+    event["webhook_display_detail"] = tr(event["webhook_detail"])
     return event
 
 app = Flask(__name__)
@@ -163,6 +166,200 @@ app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 if os.environ.get("WEBSITE_SITE_NAME"):
     app.config["SESSION_COOKIE_SECURE"] = True
+
+
+# Keep stored request values and export headers independent of the display language.
+TURKISH_TEXT = {
+    "Enterprise Access Portal": "Kurumsal Erişim Portalı",
+    "Cloud access management": "Bulut erişim yönetimi",
+    "Skip to content": "İçeriğe geç",
+    "Approver": "Onay yetkilisi",
+    "Requester": "Talep sahibi",
+    "Portal navigation": "Portal menüsü",
+    "Requests": "Talepler",
+    "Teams activity": "Teams etkinliği",
+    "Architecture": "Mimari",
+    "Access requests": "Erişim talepleri",
+    "My access requests": "Erişim taleplerim",
+    "Review requests and manage decisions across your organization.": "Kurumunuzdaki erişim taleplerini inceleyin ve sonuçlandırın.",
+    "Request access to cloud resources and track your approvals.": "Bulut kaynaklarına erişim isteyin ve talebinizin durumunu takip edin.",
+    "New request": "Yeni talep",
+    "Request summary": "Talep özeti",
+    "Total requests": "Toplam talep",
+    "Pending": "Bekleyen",
+    "Approved": "Onaylanan",
+    "Rejected": "Reddedilen",
+    "New access request": "Yeni erişim talebi",
+    "Close": "Kapat",
+    "Target system": "Hedef sistem",
+    "Resource, subscription, or Entra ID group": "Kaynak, abonelik veya Entra ID grubu",
+    "e.g. sub-prod-emea / SG-Cloud-Platform": "Örn. sub-prod-emea / SG-Cloud-Platform",
+    "Access role": "Erişim rolü",
+    "Duration": "Süre",
+    "Priority": "Öncelik",
+    "Business justification": "İş gerekçesi",
+    "Explain why access is needed and include a ticket reference if available.": "Erişim nedenini ve varsa ilgili kayıt numarasını belirtin.",
+    "Cancel": "İptal",
+    "Submit request": "Talebi gönder",
+    "Request queue": "Talep kuyruğu",
+    "Request history": "Talep geçmişi",
+    "Export audit data": "Denetim verisini dışa aktar",
+    "Download all requests": "Tüm talepleri indir",
+    "Download CSV": "CSV indir",
+    "Download JSON": "JSON indir",
+    "All": "Tümü",
+    "Search requests": "Taleplerde ara",
+    "Search": "Ara",
+    "Request": "Talep",
+    "Resource and access": "Kaynak ve erişim",
+    "Decision": "Karar",
+    "Actions": "İşlemler",
+    "RBAC / PIM guidance": "RBAC / PIM rehberi",
+    "Estimated expiry": "Tahmini bitiş",
+    "Approved by:": "Onaylayan:",
+    "Note:": "Not:",
+    "Rejected by:": "Reddeden:",
+    "Rejection reason:": "Ret gerekçesi:",
+    "Approve": "Onayla",
+    "Reject": "Reddet",
+    "No requests match the current filters.": "Filtrelere uyan talep bulunamadı.",
+    "No requests yet.": "Henüz talep yok.",
+    "Event log": "Olay günlüğü",
+    "Submission and decision events with Teams delivery status.": "Talep ve karar kayıtlarını Teams teslim durumuyla birlikte inceleyin.",
+    "Submitted": "Gönderildi",
+    "Actor:": "İşlemi yapan:",
+    "No events have been recorded.": "Henüz olay kaydı yok.",
+    "Adaptive Card inspector": "Adaptive Card inceleyici",
+    "Select an event to inspect its payload and delivery status.": "İçeriği ve teslim durumunu görmek için bir olay seçin.",
+    "Copy JSON": "JSON’u kopyala",
+    "Replay webhook": "Webhook’u yeniden gönder",
+    "Select an event to view its delivery status.": "Teslim durumunu görmek için bir olay seçin.",
+    "Teams message preview": "Teams mesaj önizlemesi",
+    "Event #": "Olay #",
+    "Delivery status: ": "Teslim durumu: ",
+    "Preview unavailable.": "Önizleme kullanılamıyor.",
+    "Copied ✓": "Kopyalandı ✓",
+    "Azure architecture": "Azure mimarisi",
+    "Identity and access": "Kimlik ve erişim",
+    "Microsoft Entra ID authenticates users. The approver list controls decisions and audit exports.": "Microsoft Entra ID kullanıcıların kimliğini doğrular. Onay listesi karar verme ve denetim dışa aktarma yetkilerini belirler.",
+    "Approvers": "Onay yetkilileri",
+    "Identity provider": "Kimlik sağlayıcı",
+    "Verified session": "Doğrulanmış oturum",
+    "Local session": "Yerel oturum",
+    "Database and runtime": "Veritabanı ve çalışma ortamı",
+    "Database engine": "Veritabanı motoru",
+    "Runtime": "Çalışma ortamı",
+    "App Service tier": "App Service katmanı",
+    "Hosting": "Uygulama barındırma",
+    "Run health check": "Sağlığı kontrol et",
+    "Health endpoint": "Sağlık uç noktası",
+    "Uptime": "Çalışma süresi",
+    "Checking...": "Kontrol ediliyor...",
+    "Health check failed: ": "Sağlık kontrolü başarısız: ",
+    "Teams notifications": "Teams bildirimleri",
+    "Adaptive Card v1.4 messages are recorded in the event log and sent when a webhook is configured.": "Adaptive Card v1.4 mesajları olay günlüğüne kaydedilir. Webhook yapılandırıldığında ayrıca Teams’e gönderilir.",
+    "Webhook configured": "Webhook yapılandırıldı",
+    "Log only": "Yalnızca kayıt",
+    "The card was saved to the event log. No webhook URL is configured.": "Kart olay günlüğüne kaydedildi. Webhook adresi yapılandırılmadı.",
+    "Sample event. Configure NOTIFY_WEBHOOK_URL to deliver future events.": "Örnek olay. Yeni olayları göndermek için NOTIFY_WEBHOOK_URL ayarını yapılandırın.",
+    "FinOps and cost controls": "FinOps ve maliyet kontrolü",
+    "Azure SQL Free Offer": "Azure SQL Ücretsiz Teklif",
+    "$0 within the monthly allowance": "Aylık kota içinde $0",
+    "~$1.65 / 10 days": "10 gün / ~$1.65",
+    "~$4.30 / 10 days": "10 gün / ~$4.30",
+    "Estimated 10-day total": "10 günlük tahmini toplam",
+    "Free Offer ~$4.30 · Basic ~$5.95": "Ücretsiz Teklif ~$4.30 · Basic ~$5.95",
+    "Estimates vary by region. To avoid overage charges on the Free Offer, choose automatic pause at the monthly limit.": "Tahminler bölgeye göre değişir. Ücretsiz Teklifte kota aşımı ücretinden kaçınmak için aylık sınırda otomatik duraklatmayı seçin.",
+    "Access provisioning": "Erişim atama",
+    "Approvals record a decision. Role assignment and PIM activation are managed separately.": "Onay, kararı kayda geçirir. Rol ataması ve PIM etkinleştirmesi ayrıca yönetilir.",
+    "Configuration": "Yapılandırma",
+    "Key Vault reference": "Key Vault referansı",
+    "Application Insights": "Application Insights",
+    "Configured": "Yapılandırıldı",
+    "Not configured": "Yapılandırılmadı",
+    "Approve request": "Talebi onayla",
+    "Decision note (optional)": "Karar notu (isteğe bağlı)",
+    "e.g. Approved temporary access through PIM.": "Örn. PIM üzerinden geçici erişim onaylandı.",
+    "Confirm approval": "Onayı tamamla",
+    "Reject request": "Talebi reddet",
+    "Request a less privileged role or a shorter JIT activation.": "Daha düşük yetkili bir rol veya daha kısa JIT süresi isteyin.",
+    "Least privilege": "En az yetki",
+    "Add a clear business justification, resource scope, and ticket reference.": "İş gerekçesini, kaynak kapsamını ve ilgili kayıt numarasını ekleyin.",
+    "Insufficient justification": "Yetersiz gerekçe",
+    "Manager approval is required for production access.": "Üretim ortamına erişim için yönetici onayı gerekiyor.",
+    "Manager approval required": "Yönetici onayı gerekli",
+    "Rejection reason (required)": "Ret gerekçesi (zorunlu)",
+    "Explain why this request was rejected.": "Talebin neden reddedildiğini açıklayın.",
+    "Confirm rejection": "Reddi tamamla",
+    "Sign out": "Oturumu kapat",
+    "Language": "Dil",
+    "Appearance": "Görünüm",
+    "Light": "Açık",
+    "Dark": "Koyu",
+    "Apply preferences": "Tercihleri uygula",
+    "Local development": "Yerel geliştirme",
+    "Local demo": "Yerel demo",
+    "Azure Subscription (Contributor)": "Azure Aboneliği (Contributor)",
+    "Microsoft Entra ID group": "Microsoft Entra ID grubu",
+    "Azure SQL / Storage account": "Azure SQL / Depolama hesabı",
+    "Other enterprise resource": "Diğer kurumsal kaynak",
+    "Reader": "Okuyucu (Reader)",
+    "Contributor": "Katkıda Bulunan (Contributor)",
+    "Owner": "Sahip (Owner)",
+    "7 days": "7 gün",
+    "30 days": "30 gün",
+    "90 days": "90 gün",
+    "Permanent": "Kalıcı",
+    "High": "Yüksek",
+    "Urgent": "Acil",
+    "Delivered": "Teslim edildi",
+    "Error": "Hata",
+    "Configuration error": "Yapılandırma hatası",
+    "Connection error": "Bağlantı hatası",
+    "Reader can view resources. Assign access at the required resource scope.": "Reader kaynakları görüntüleyebilir. Erişimi yalnızca gerekli kaynak kapsamına atayın.",
+    "Contributor can change and delete resources. Use the narrowest scope.": "Contributor kaynakları değiştirebilir ve silebilir. En dar kapsamı kullanın.",
+    "Owner can manage resources and assign roles. Use a narrow scope and prefer PIM.": "Owner kaynakları yönetebilir ve rol atayabilir. Kapsamı dar tutun ve PIM’i tercih edin.",
+    "Set a PIM activation limit and require MFA and approval.": "PIM etkinleştirme süresini sınırlayın, MFA ve onay isteyin.",
+    "Verify the role and resource scope.": "Rolü ve kaynak kapsamını doğrulayın.",
+    "The {days}-day estimate uses the {basis} date.": "{days} günlük tahmin {basis} tarihine göre hesaplanır.",
+    "approval": "onay",
+    "request": "talep",
+    "The date shown is hypothetical for a rejected request.": "Reddedilen talep için gösterilen tarih varsayımsaldır.",
+    "The PIM policy sets the activation duration.": "Etkinleştirme süresi PIM ilkesiyle belirlenir.",
+    "Permanent access requires justification and regular access reviews.": "Kalıcı erişim gerekçe ve düzenli erişim incelemesi gerektirir.",
+    "PIM activations are time-limited even for permanent eligibility.": "Kalıcı uygunlukta bile PIM etkinleştirme süresi sınırlıdır.",
+    "Verify the requested duration.": "Talep edilen süreyi doğrulayın.",
+    "Security verification failed. Refresh the page and try again.": "Güvenlik doğrulaması başarısız oldu. Sayfayı yenileyip tekrar deneyin.",
+    "This action requires the approver role.": "Bu işlem için onay yetkisi gerekir.",
+    "Azure SQL is temporarily unavailable.": "Azure SQL geçici olarak kullanılamıyor.",
+    "Enter a resource, subscription, or Entra ID group name.": "Bir kaynak, abonelik veya Entra ID grup adı girin.",
+    "Enter a business justification of at least 10 characters.": "En az 10 karakterlik iş gerekçesi girin.",
+    "Request {code} submitted. Teams delivery: {status}.": "{code} numaralı talep gönderildi. Teams teslim durumu: {status}.",
+    "Request not found.": "Talep bulunamadı.",
+    "{code} is already {status}.": "{code} numaralı talebin mevcut durumu: {status}.",
+    "Someone else already updated this request. Refresh to view the latest status.": "Bu talep başka bir işlemle güncellendi. Son durumu görmek için sayfayı yenileyin.",
+    "{code} approved. Teams delivery: {status}.": "{code} numaralı talep onaylandı. Teams teslim durumu: {status}.",
+    "{code} rejected. Teams delivery: {status}.": "{code} numaralı talep reddedildi. Teams teslim durumu: {status}.",
+    "Enter a rejection reason of at least five characters.": "En az beş karakterlik ret gerekçesi girin.",
+    "Event not found.": "Olay bulunamadı.",
+    "{code} Teams delivery: {status}": "{code} Teams teslim durumu: {status}",
+    "{code} will be approved.": "{code} numaralı talep onaylanacak.",
+    "Enter a reason to reject {code}.": "{code} numaralı talebi reddetmek için gerekçe girin.",
+}
+
+
+def _locale() -> str:
+    return "tr" if has_request_context() and session.get("locale") == "tr" else "en"
+
+
+def tr(message: str, **values: Any) -> str:
+    localized = TURKISH_TEXT.get(message, message) if _locale() == "tr" else message
+    return localized.format(**values) if values else localized
+
+
+def _webhook_label(status: str) -> str:
+    prefix, separator, suffix = status.partition(" (")
+    return tr(prefix) + separator + suffix
 
 
 # ---------------------------------------------------------------------------
@@ -795,7 +992,7 @@ else:
 @app.before_request
 def check_database_startup():
     if request.environ.get("portal.db_unavailable") and request.endpoint != "health":
-        abort(503, description="Azure SQL is temporarily unavailable.")
+        abort(503, description=tr("Azure SQL is temporarily unavailable."))
 
 
 # ---------------------------------------------------------------------------
@@ -886,7 +1083,7 @@ def verify_csrf_token() -> None:
     expected = session.get("csrf_token", "")
     submitted = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token", "")
     if not expected or not submitted or not secrets.compare_digest(expected, submitted):
-        abort(400, description="Security verification failed. Refresh the page and try again.")
+        abort(400, description=tr("Security verification failed. Refresh the page and try again."))
 
 
 def approver_required(fn):
@@ -894,7 +1091,7 @@ def approver_required(fn):
     def wrapper(*args, **kwargs):
         user = get_current_user()
         if not user["is_approver"]:
-            abort(403, description="This action requires the approver role.")
+            abort(403, description=tr("This action requires the approver role."))
         return fn(*args, **kwargs)
 
     return wrapper
@@ -1065,8 +1262,11 @@ AUDIT_COLUMNS = (
 )
 
 
-def _access_timing(row: dict[str, Any]) -> dict[str, Any]:
-    role_note = ROLE_SECURITY_NOTES.get(row["access_level"], "Verify the role and resource scope.")
+def _access_timing(row: dict[str, Any], *, localized: bool = False) -> dict[str, Any]:
+    def label(message, **values):
+        return tr(message, **values) if localized else message.format(**values)
+
+    role_note = label(ROLE_SECURITY_NOTES.get(row["access_level"], "Verify the role and resource scope."))
     days = DURATION_DAYS.get(row["duration"])
     estimated_end = None
     if days:
@@ -1078,17 +1278,17 @@ def _access_timing(row: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError, OverflowError):
             pass
         basis = "approval" if approved_at else "request"
-        duration_note = f"The {days}-day estimate uses the {basis} date."
+        duration_note = label("The {days}-day estimate uses the {basis} date.", days=days, basis=label(basis))
         if row["status"] == STATUS_REJECTED:
-            duration_note += " The date shown is hypothetical for a rejected request."
+            duration_note += " " + label("The date shown is hypothetical for a rejected request.")
         if row["access_level"] == ACCESS_LEVELS[3]:
-            duration_note += " The PIM policy sets the activation duration."
+            duration_note += " " + label("The PIM policy sets the activation duration.")
     elif row["duration"] == DURATIONS[3]:
-        duration_note = "Permanent access requires justification and regular access reviews."
+        duration_note = label("Permanent access requires justification and regular access reviews.")
         if row["access_level"] == ACCESS_LEVELS[3]:
-            duration_note += " PIM activations are time-limited even for permanent eligibility."
+            duration_note += " " + label("PIM activations are time-limited even for permanent eligibility.")
     else:
-        duration_note = "Verify the requested duration."
+        duration_note = label("Verify the requested duration.")
     return {
         "security_note": role_note,
         "duration_note": duration_note,
@@ -1129,6 +1329,23 @@ def audit_export(export_format: str):
     response.headers["Content-Disposition"] = f'attachment; filename="portal-audit.{export_format}"'
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.post("/preferences")
+def set_preferences():
+    verify_csrf_token()
+    locale = request.form.get("locale")
+    theme = request.form.get("theme")
+    if locale in {"en", "tr"}:
+        session["locale"] = locale
+    if theme in {"light", "dark"}:
+        session["theme"] = theme
+    return redirect(url_for(
+        "index",
+        tab=request.form.get("tab", "requests"),
+        status=request.form.get("status", "All"),
+        q=request.form.get("q", ""),
+    ), code=303)
 
 
 @app.route("/", methods=["GET"])
@@ -1177,13 +1394,14 @@ def index():
             if q_lower in r["request_code"].lower()
             or q_lower in r["requester_email"].lower()
             or q_lower in r["target_system"].lower()
+            or q_lower in tr(r["target_system"]).lower()
             or q_lower in r["resource_detail"].lower()
             or q_lower in r["justification"].lower()
             or q_lower in (r["rejection_reason"] or "").lower()
         ]
 
     for row in filtered_requests:
-        row.update(_access_timing(row))
+        row.update(_access_timing(row, localized=True))
 
     events: list[dict[str, Any]] = []
     if active_tab == "teams":
@@ -1198,6 +1416,9 @@ def index():
 
     return render_template_string(
         PORTAL_HTML,
+        tr=tr,
+        locale=_locale(),
+        theme="dark" if session.get("theme") == "dark" else "light",
         app_title=APP_TITLE,
         app_subtitle=APP_SUBTITLE,
         footer_label=FOOTER_LABEL,
@@ -1241,11 +1462,11 @@ def create_request():
         priority = PRIORITIES[0]
 
     if not resource_detail or len(resource_detail) < 2:
-        flash("Enter a resource, subscription, or Entra ID group name.", "error")
+        flash(tr("Enter a resource, subscription, or Entra ID group name."), "error")
         return redirect(url_for("index", tab="requests", compose=1))
 
     if not justification or len(justification) < 10:
-        flash("Enter a business justification of at least 10 characters.", "error")
+        flash(tr("Enter a business justification of at least 10 characters."), "error")
         return redirect(url_for("index", tab="requests", compose=1))
 
     resource_detail = resource_detail[:180]
@@ -1293,7 +1514,7 @@ def create_request():
 
     logger.info("Access request created: %s by %s (webhook=%s)", req_code, user["email"], webhook_status)
     flash(
-        f"Request {req_code} submitted. Teams delivery: {webhook_status}.",
+        tr("Request {code} submitted. Teams delivery: {status}.", code=req_code, status=_webhook_label(webhook_status)),
         "success",
     )
     return redirect(url_for("index", tab="requests"))
@@ -1308,10 +1529,10 @@ def approve_request(req_id: int):
 
     row = db.execute("SELECT * FROM access_requests WHERE id = ?", (req_id,)).fetchone()
     if not row:
-        abort(404, description="Request not found.")
+        abort(404, description=tr("Request not found."))
     current_status = _request_value("status", row["status"])
     if current_status != STATUS_PENDING:
-        flash(f"{row['request_code']} is already {current_status.lower()}.", "error")
+        flash(tr("{code} is already {status}.", code=row["request_code"], status=tr(current_status).lower()), "error")
         return redirect(url_for("index", tab="requests"))
 
     decision_note = request.form.get("decision_note", "").strip()[:500] or None
@@ -1326,7 +1547,7 @@ def approve_request(req_id: int):
         (STATUS_APPROVED, user["email"], decision_at, decision_note, req_id, row["status"]),
     )
     if decision.rowcount != 1:
-        flash("Someone else already updated this request. Refresh to view the latest status.", "error")
+        flash(tr("Someone else already updated this request. Refresh to view the latest status."), "error")
         return redirect(url_for("index", tab="requests"))
 
 
@@ -1343,7 +1564,7 @@ def approve_request(req_id: int):
 
     logger.info("Access request approved: %s by %s", updated_row["request_code"], user["email"])
     flash(
-        f"{updated_row['request_code']} approved. Teams delivery: {webhook_status}.",
+        tr("{code} approved. Teams delivery: {status}.", code=updated_row["request_code"], status=_webhook_label(webhook_status)),
         "success",
     )
     return redirect(url_for("index", tab="requests"))
@@ -1358,15 +1579,15 @@ def reject_request(req_id: int):
 
     row = db.execute("SELECT * FROM access_requests WHERE id = ?", (req_id,)).fetchone()
     if not row:
-        abort(404, description="Request not found.")
+        abort(404, description=tr("Request not found."))
     current_status = _request_value("status", row["status"])
     if current_status != STATUS_PENDING:
-        flash(f"{row['request_code']} is already {current_status.lower()}.", "error")
+        flash(tr("{code} is already {status}.", code=row["request_code"], status=tr(current_status).lower()), "error")
         return redirect(url_for("index", tab="requests"))
 
     rejection_reason = request.form.get("rejection_reason", "").strip()[:600]
     if not rejection_reason or len(rejection_reason) < 5:
-        flash("Enter a rejection reason of at least five characters.", "error")
+        flash(tr("Enter a rejection reason of at least five characters."), "error")
         return redirect(url_for("index", tab="requests"))
 
     decision_at = _utc_now_iso()
@@ -1379,7 +1600,7 @@ def reject_request(req_id: int):
         (STATUS_REJECTED, user["email"], decision_at, rejection_reason, req_id, row["status"]),
     )
     if decision.rowcount != 1:
-        flash("Someone else already updated this request. Refresh to view the latest status.", "error")
+        flash(tr("Someone else already updated this request. Refresh to view the latest status."), "error")
         return redirect(url_for("index", tab="requests"))
 
 
@@ -1396,7 +1617,7 @@ def reject_request(req_id: int):
 
     logger.info("Access request rejected: %s by %s", updated_row["request_code"], user["email"])
     flash(
-        f"{updated_row['request_code']} rejected. Teams delivery: {webhook_status}.",
+        tr("{code} rejected. Teams delivery: {status}.", code=updated_row["request_code"], status=_webhook_label(webhook_status)),
         "success",
     )
     return redirect(url_for("index", tab="requests"))
@@ -1409,7 +1630,7 @@ def replay_event_webhook(event_id: int):
     db = get_db()
     ev = db.execute("SELECT * FROM event_logs WHERE id = ?", (event_id,)).fetchone()
     if not ev:
-        abort(404, description="Event not found.")
+        abort(404, description=tr("Event not found."))
 
     payload = json.loads(ev["adaptive_card_json"])
     webhook_status, webhook_detail = dispatch_teams_webhook(payload)
@@ -1424,7 +1645,7 @@ def replay_event_webhook(event_id: int):
     )
     db.commit()
 
-    flash(f"{ev['request_code']} Teams delivery: {webhook_status}", "success")
+    flash(tr("{code} Teams delivery: {status}", code=ev["request_code"], status=_webhook_label(webhook_status)), "success")
     return redirect(url_for("index", tab="teams"))
 
 
@@ -1433,1205 +1654,354 @@ def replay_event_webhook(event_id: int):
 # ---------------------------------------------------------------------------
 
 PORTAL_HTML = r"""<!DOCTYPE html>
-<html lang="en">
+<html lang="{{ locale }}" data-theme="{{ theme }}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{{ app_title }}</title>
+  <title>{{ tr(app_title) }}</title>
   <style>
     :root {
-      --navy-950: #071324;
-      --navy-900: #0B1F3A;
-      --azure-800: #0F3566;
-      --azure-600: #0078D4;
-      --azure-700: #106EBE;
-      --azure-50: #EFF6FC;
-      --bg-page: #F3F6FA;
-      --surface: #FFFFFF;
-      --border: #E2E8F0;
-      --border-strong: #CBD5E1;
-      --text-primary: #0F172A;
-      --text-secondary: #475569;
-      --text-muted: #64748B;
-      --emerald-bg: #ECFDF5;
-      --emerald-text: #065F46;
-      --emerald-border: #A7F3D0;
-      --amber-bg: #FFFBEB;
-      --amber-text: #92400E;
-      --amber-border: #FDE68A;
-      --rose-bg: #FEF2F2;
-      --rose-text: #991B1B;
-      --rose-border: #FECACA;
-      --slate-bg: #F1F5F9;
-      --radius-lg: 12px;
-      --radius-md: 8px;
-      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
-      --shadow-md: 0 4px 14px rgba(15, 23, 42, 0.07);
-      --font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", Roboto, Helvetica, Arial, sans-serif;
-      --font-mono: "Cascadia Code", "Fira Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+      color-scheme: light;
+      --bg: #f3f6f5;
+      --surface: #fff;
+      --subtle: #f6f8f7;
+      --hover: #edf3f0;
+      --line: #dbe4df;
+      --strong-line: #bfcfc7;
+      --text-primary: #172821;
+      --text-secondary: #40564c;
+      --text-muted: #536a60;
+      --accent: #06654f;
+      --accent-hover: #074f40;
+      --accent-soft: #dfeee8;
+      --on-accent: #fff;
+      --focus: #04785c;
+      --success: #136248;
+      --success-bg: #e8f4ed;
+      --warning: #76520c;
+      --warning-bg: #fbf2d9;
+      --danger: #9b302e;
+      --danger-bg: #fae9e7;
+      --shadow: 0 12px 34px rgb(21 45 35 / 9%);
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Consolas, monospace;
     }
 
-    * { box-sizing: border-box; }
-    html, body {
-      margin: 0;
-      padding: 0;
-      min-height: 100%;
-      font-family: var(--font-sans);
-      background-color: var(--bg-page);
-      color: var(--text-primary);
-      -webkit-font-smoothing: antialiased;
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #111916;
+      --surface: #18241f;
+      --subtle: #1d2b25;
+      --hover: #23382e;
+      --line: #34483e;
+      --strong-line: #4e685a;
+      --text-primary: #eef6f1;
+      --text-secondary: #bfcec5;
+      --text-muted: #a0b5aa;
+      --accent: #96d7bd;
+      --accent-hover: #b5e8d2;
+      --accent-soft: #223f34;
+      --on-accent: #12271d;
+      --focus: #a2e2c9;
+      --success: #a0ddbb;
+      --success-bg: #213c2f;
+      --warning: #f1d08a;
+      --warning-bg: #40351e;
+      --danger: #ffc0b9;
+      --danger-bg: #482c2a;
+      --shadow: 0 12px 36px rgb(0 0 0 / 24%);
     }
 
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html { background: var(--bg); }
     body {
-      display: flex;
-      flex-direction: column;
-      min-height: 100vh;
-    }
-
-    /* Header */
-    .topbar {
-      background: linear-gradient(125deg, var(--navy-950) 0%, var(--navy-900) 48%, var(--azure-800) 100%);
-      color: #FFFFFF;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.12);
-      box-shadow: 0 2px 12px rgba(7, 19, 36, 0.25);
-    }
-
-    .topbar-inner {
-      max-width: 1440px;
-      margin: 0 auto;
-      padding: 16px 28px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 20px;
-      flex-wrap: wrap;
-    }
-
-    .brand-group {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-    }
-
-    .brand-logo {
-      width: 42px;
-      height: 42px;
-      border-radius: 10px;
-      background: linear-gradient(135deg, #0078D4 0%, #50E6FF 100%);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      box-shadow: 0 4px 12px rgba(0, 120, 212, 0.35);
-      flex-shrink: 0;
-    }
-
-    .brand-title {
-      margin: 0;
-      font-size: 1.15rem;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-      color: #FFFFFF;
-    }
-
-    .brand-subtitle {
-      margin: 3px 0 0;
-      font-size: 0.8rem;
-      color: #BAE6FD;
-      font-weight: 500;
-      letter-spacing: 0.01em;
-    }
-
-    .user-panel {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-
-    .user-chip {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      background: rgba(255, 255, 255, 0.08);
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      padding: 7px 14px;
-      border-radius: 999px;
-    }
-
-    .user-avatar {
-      width: 26px;
-      height: 26px;
-      border-radius: 50%;
-      background: rgba(80, 230, 255, 0.22);
-      border: 1px solid rgba(80, 230, 255, 0.45);
-      color: #E0F2FE;
-      font-size: 0.75rem;
-      font-weight: 700;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      text-transform: uppercase;
-    }
-
-    .user-meta {
-      display: flex;
-      flex-direction: column;
-      line-height: 1.2;
-    }
-
-    .user-email {
-      font-size: 0.84rem;
-      font-weight: 600;
-      color: #FFFFFF;
-    }
-
-    .user-auth-source {
-      font-size: 0.68rem;
-      color: #94A3B8;
-    }
-
-    .role-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 13px;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-weight: 700;
-      letter-spacing: 0.03em;
-      text-transform: uppercase;
-    }
-
-    .role-badge.approver {
-      background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%);
-      color: #071324;
-      box-shadow: 0 2px 10px rgba(245, 158, 11, 0.35);
-    }
-
-    .role-badge.user {
-      background: rgba(255, 255, 255, 0.14);
-      color: #E2E8F0;
-      border: 1px solid rgba(255, 255, 255, 0.24);
-    }
-
-    /* Navigation */
-    .tabbar-wrap {
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
-    }
-
-    .tabbar {
-      max-width: 1440px;
-      margin: 0 auto;
-      padding: 0 28px;
-      display: flex;
-      gap: 6px;
-      overflow-x: auto;
-    }
-
-    .tab-link {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 14px 18px;
-      font-size: 0.9rem;
-      font-weight: 600;
-      color: var(--text-secondary);
-      text-decoration: none;
-      border-bottom: 3px solid transparent;
-      white-space: nowrap;
-      transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
-    }
-
-    .tab-link:hover {
-      color: var(--azure-600);
-      background: #F8FAFC;
-    }
-
-    .tab-link.active {
-      color: var(--azure-600);
-      border-bottom-color: var(--azure-600);
-    }
-
-    /* Main container */
-    .main {
-      flex: 1;
-      max-width: 1440px;
-      width: 100%;
-      margin: 0 auto;
-      padding: 24px 28px 36px;
-    }
-
-    /* Flash messages */
-    .flash-stack {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      margin-bottom: 18px;
-    }
-
-    .flash {
-      padding: 12px 16px;
-      border-radius: var(--radius-md);
-      font-size: 0.88rem;
-      font-weight: 500;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      border: 1px solid transparent;
-      box-shadow: var(--shadow-sm);
-    }
-
-    .flash.success {
-      background: var(--emerald-bg);
-      color: var(--emerald-text);
-      border-color: var(--emerald-border);
-    }
-
-    .flash.error {
-      background: var(--rose-bg);
-      color: var(--rose-text);
-      border-color: var(--rose-border);
-    }
-
-    /* Request summary cards */
-    .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 16px;
-      margin-bottom: 22px;
-    }
-
-    .kpi-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      padding: 18px 20px;
-      box-shadow: var(--shadow-sm);
-      position: relative;
-      overflow: hidden;
-    }
-
-    .kpi-card::before {
-      content: "";
-      position: absolute;
-      top: 0;
-      left: 0;
-      right: 0;
-      height: 3px;
-      background: var(--azure-600);
-    }
-
-    .kpi-card.pending::before { background: #F59E0B; }
-    .kpi-card.approved::before { background: #10B981; }
-    .kpi-card.rejected::before { background: #EF4444; }
-
-    .kpi-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 10px;
-    }
-
-    .kpi-label {
-      font-size: 0.82rem;
-      font-weight: 600;
-      color: var(--text-muted);
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-
-    .kpi-icon {
-      width: 30px;
-      height: 30px;
-      border-radius: 8px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 0.9rem;
-      background: var(--azure-50);
-      color: var(--azure-600);
-    }
-
-    .kpi-card.pending .kpi-icon { background: var(--amber-bg); color: #D97706; }
-    .kpi-card.approved .kpi-icon { background: var(--emerald-bg); color: #059669; }
-    .kpi-card.rejected .kpi-icon { background: var(--rose-bg); color: #DC2626; }
-
-    .kpi-value {
-      font-size: 2rem;
-      font-weight: 700;
-      line-height: 1.1;
-      font-variant-numeric: tabular-nums;
-      color: var(--text-primary);
-    }
-
-    /* Request layout */
-    .workspace-grid {
-      display: grid;
-      grid-template-columns: 375px minmax(0, 1fr);
-      gap: 20px;
-      align-items: start;
-    }
-
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      box-shadow: var(--shadow-sm);
-      overflow: hidden;
-    }
-
-    .card-header {
-      padding: 16px 20px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      background: #FAFBFD;
-    }
-
-    .card-title {
+      grid-template: auto 1fr auto / 228px minmax(0, 1fr);
+      min-height: 100dvh;
       margin: 0;
-      font-size: 0.98rem;
-      font-weight: 700;
       color: var(--text-primary);
+      font: 0.9rem/1.5 var(--font-sans);
     }
 
-    .card-subtitle {
-      margin: 2px 0 0;
-      font-size: 0.78rem;
-      color: var(--text-muted);
-    }
-
-    .card-body {
-      padding: 20px;
-    }
-
-    /* Form controls */
-    .form-group {
-      margin-bottom: 14px;
-    }
-
-    .form-row-2 {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 12px;
-    }
-
-    label {
-      display: block;
-      font-size: 0.8rem;
-      font-weight: 600;
-      color: var(--text-secondary);
-      margin-bottom: 6px;
-    }
-
-    input[type="text"],
-    select,
-    textarea {
-      width: 100%;
-      padding: 9px 12px;
-      border: 1px solid var(--border-strong);
-      border-radius: var(--radius-md);
-      font-family: var(--font-sans);
-      font-size: 0.88rem;
-      color: var(--text-primary);
-      background: #FFFFFF;
-      transition: border-color 0.15s ease, box-shadow 0.15s ease;
-    }
-
-    input[type="text"]:focus,
-    select:focus,
-    textarea:focus {
-      outline: none;
-      border-color: var(--azure-600);
-      box-shadow: 0 0 0 3px rgba(0, 120, 212, 0.14);
-    }
-
-    textarea {
-      resize: vertical;
-      min-height: 88px;
-    }
-
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      padding: 9px 16px;
-      border-radius: var(--radius-md);
-      font-family: var(--font-sans);
-      font-size: 0.85rem;
-      font-weight: 600;
-      cursor: pointer;
-      border: 1px solid transparent;
-      text-decoration: none;
-      transition: background 0.15s ease, border-color 0.15s ease, transform 0.05s ease;
-    }
-
-    .btn:active { transform: translateY(1px); }
-
-    .btn-primary {
-      background: var(--azure-600);
-      color: #FFFFFF;
-      width: 100%;
-      padding: 11px 16px;
-    }
-    .btn-primary:hover { background: var(--azure-700); }
-
-    .btn-secondary {
-      background: #FFFFFF;
-      color: var(--text-primary);
-      border-color: var(--border-strong);
-    }
-    .btn-secondary:hover { background: #F8FAFC; }
-
-    .btn-approve {
-      background: var(--emerald-bg);
-      color: var(--emerald-text);
-      border-color: var(--emerald-border);
-      padding: 6px 11px;
-      font-size: 0.78rem;
-    }
-    .btn-approve:hover { background: #D1FAE5; }
-
-    .btn-reject {
-      background: var(--rose-bg);
-      color: var(--rose-text);
-      border-color: var(--rose-border);
-      padding: 6px 11px;
-      font-size: 0.78rem;
-    }
-    .btn-reject:hover { background: #FEE2E2; }
-
-    /* Filters and table */
-    .filter-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
-      padding: 12px 20px;
-      border-bottom: 1px solid var(--border);
-      background: #FFFFFF;
-    }
-
-    .filter-pills {
-      display: flex;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-
-    .pill {
-      padding: 5px 12px;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      text-decoration: none;
-      color: var(--text-secondary);
-      background: var(--slate-bg);
-      border: 1px solid transparent;
-    }
-
-    .pill:hover { background: #E2E8F0; }
-    .pill.active {
-      background: var(--azure-600);
-      color: #FFFFFF;
-    }
-
-    .search-form {
-      display: flex;
-      gap: 6px;
-      align-items: center;
-    }
-
-    .search-input {
-      width: 220px !important;
-      padding: 6px 10px !important;
-      font-size: 0.82rem !important;
-    }
-
-    .table-wrap {
-      overflow-x: auto;
-    }
-
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.84rem;
-    }
-
-    thead th {
-      text-align: left;
-      padding: 11px 14px;
-      font-size: 0.74rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      color: var(--text-muted);
-      background: #F8FAFC;
-      border-bottom: 1px solid var(--border);
-      white-space: nowrap;
-    }
-
-    tbody td {
-      padding: 14px;
-      border-bottom: 1px solid var(--border);
-      vertical-align: top;
-    }
-
-    tbody tr:hover {
-      background: #FAFCFF;
-    }
-
-    tbody tr:last-child td {
-      border-bottom: none;
-    }
-
-    .mono {
-      font-family: var(--font-mono);
-      font-size: 0.78rem;
-    }
-
-    .req-code {
-      font-family: var(--font-mono);
-      font-weight: 700;
-      font-size: 0.8rem;
-      color: var(--azure-800);
-    }
-
-    .sub-text {
-      display: block;
-      font-size: 0.75rem;
-      color: var(--text-muted);
-      margin-top: 3px;
-    }
-
-    .status-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      font-size: 0.75rem;
-      font-weight: 700;
-      border: 1px solid transparent;
-      white-space: nowrap;
-    }
-
-    .status-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-    }
-
-    .status-pending {
-      background: var(--amber-bg);
-      color: var(--amber-text);
-      border-color: var(--amber-border);
-    }
-    .status-pending .status-dot { background: #F59E0B; }
-
-    .status-approved {
-      background: var(--emerald-bg);
-      color: var(--emerald-text);
-      border-color: var(--emerald-border);
-    }
-    .status-approved .status-dot { background: #10B981; }
-
-    .status-rejected {
-      background: var(--rose-bg);
-      color: var(--rose-text);
-      border-color: var(--rose-border);
-    }
-    .status-rejected .status-dot { background: #EF4444; }
-
-    .priority-tag {
-      display: inline-block;
-      font-size: 0.7rem;
-      font-weight: 700;
-      padding: 2px 7px;
-      border-radius: 4px;
-      background: var(--slate-bg);
-      color: var(--text-secondary);
-      margin-top: 4px;
-    }
-
-    .priority-tag.urgent { background: #FEE2E2; color: #991B1B; }
-    .priority-tag.high { background: #FEF3C7; color: #92400E; }
-
-    .decision-box {
-      margin-top: 6px;
-      padding: 8px 10px;
-      border-radius: 6px;
-      font-size: 0.76rem;
-      line-height: 1.4;
-    }
-
-    .decision-box.rejected {
-      background: #FFF5F5;
-      border-left: 3px solid #EF4444;
-      color: #7F1D1D;
-    }
-
-    .decision-box.approved {
-      background: #F0FDF4;
-      border-left: 3px solid #10B981;
-      color: #14532D;
-    }
-
-    .action-stack {
-      display: flex;
-      gap: 6px;
-      flex-wrap: nowrap;
-    }
-
-    /* Teams activity */
-    .teams-grid {
-      display: grid;
-      grid-template-columns: 420px minmax(0, 1fr);
-      gap: 20px;
-      align-items: start;
-    }
-
-    .event-list {
-      max-height: 680px;
-      overflow-y: auto;
-    }
-
-    .event-item {
-      padding: 14px 18px;
-      border-bottom: 1px solid var(--border);
-      cursor: pointer;
-      transition: background 0.12s ease;
-    }
-
-    .event-item:hover { background: #F8FAFC; }
-    .event-item.selected {
-      background: var(--azure-50);
-      border-left: 4px solid var(--azure-600);
-      padding-left: 14px;
-    }
-
-    .event-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 6px;
-    }
-
-    .event-badge {
-      font-size: 0.7rem;
-      font-weight: 700;
-      padding: 2px 8px;
-      border-radius: 4px;
-      text-transform: uppercase;
-    }
-
-    .event-badge.create { background: #DBEAFE; color: #1E40AF; }
-    .event-badge.approve { background: #D1FAE5; color: #065F46; }
-    .event-badge.reject { background: #FEE2E2; color: #991B1B; }
-
-    .webhook-pill {
-      font-size: 0.72rem;
-      font-weight: 600;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: var(--slate-bg);
-      color: var(--text-secondary);
-    }
-
-    .webhook-pill.sent { background: var(--emerald-bg); color: var(--emerald-text); }
-    .webhook-pill.ready { background: var(--azure-50); color: var(--azure-700); }
-    .webhook-pill.err { background: var(--rose-bg); color: var(--rose-text); }
-
-    .json-viewer {
-      background: #0B1220;
-      color: #E2E8F0;
-      font-family: var(--font-mono);
-      font-size: 0.79rem;
-      line-height: 1.55;
-      padding: 18px;
-      border-radius: var(--radius-md);
-      overflow-x: auto;
-      max-height: 520px;
-      margin: 0;
-      border: 1px solid #1E293B;
-    }
-
-    .teams-preview-shell {
-      background: #F5F5F5;
-      border: 1px solid #E1DFDD;
-      border-radius: 10px;
-      padding: 18px;
-    }
-
-    .teams-card-mock {
-      background: #FFFFFF;
-      border: 1px solid #E1DFDD;
-      border-left: 4px solid #6264A7;
-      border-radius: 8px;
-      padding: 16px 18px;
-      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.05);
-    }
-
-    .teams-card-kicker {
-      font-size: 0.7rem;
-      font-weight: 700;
-      color: #6264A7;
-      letter-spacing: 0.04em;
-    }
-
-    .teams-card-title {
-      font-size: 1.05rem;
-      font-weight: 700;
-      margin: 4px 0 12px;
-      color: #242424;
-    }
-
-    .teams-facts {
-      display: grid;
-      grid-template-columns: 140px 1fr;
-      gap: 6px 12px;
-      font-size: 0.82rem;
-      margin-bottom: 12px;
-    }
-
-    .teams-fact-k { color: #616161; font-weight: 600; }
-    .teams-fact-v { color: #242424; word-break: break-word; }
-
-    /* Architecture */
-    .arch-banner {
-      background: linear-gradient(120deg, #0B1F3A 0%, #103A70 100%);
-      color: #FFFFFF;
-      border-radius: var(--radius-lg);
-      padding: 22px 24px;
-      margin-bottom: 20px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 20px;
-      flex-wrap: wrap;
-      box-shadow: var(--shadow-md);
-    }
-
-    .arch-flow {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-
-    .flow-node {
-      background: rgba(255, 255, 255, 0.1);
-      border: 1px solid rgba(255, 255, 255, 0.2);
-      padding: 8px 12px;
-      border-radius: 8px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      color: #E0F2FE;
-    }
-
-    .flow-arrow { color: #50E6FF; font-weight: 700; }
-
-    .arch-grid {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 18px;
-      margin-bottom: 20px;
-    }
-
-    .arch-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      padding: 20px;
-      box-shadow: var(--shadow-sm);
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-
-    .arch-card-top {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 10px;
-    }
-
-    .arch-card h3 {
-      margin: 0;
-      font-size: 0.96rem;
-      color: var(--text-primary);
-    }
-
-    .arch-card p {
-      margin: 0;
-      font-size: 0.83rem;
-      color: var(--text-secondary);
-      line-height: 1.5;
-    }
-
-    .arch-meta-list {
-      margin: 0;
-      padding: 0;
-      list-style: none;
-      border-top: 1px solid var(--border);
-      padding-top: 10px;
-      font-size: 0.78rem;
-      color: var(--text-secondary);
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
-    .arch-meta-list li {
-      display: flex;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    /* Modal */
-    .modal-card {
-      background: #FFFFFF;
-      border-radius: var(--radius-lg);
-      width: 100%;
-      max-width: 480px;
-      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.28);
-      overflow: hidden;
-      border: 1px solid var(--border);
-    }
-
-    .modal-header {
-      padding: 16px 20px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-
-    .modal-header h3 { margin: 0; font-size: 1rem; }
-
-    .modal-close {
-      background: none;
-      border: none;
-      font-size: 1.25rem;
-      cursor: pointer;
-      color: var(--text-muted);
-    }
-
-    .modal-body { padding: 20px; }
-
-    .modal-footer {
-      padding: 14px 20px;
-      background: #F8FAFC;
-      border-top: 1px solid var(--border);
-      display: flex;
-      justify-content: flex-end;
-      gap: 10px;
-    }
-
-    .chip-row {
-      display: flex;
-      gap: 6px;
-      flex-wrap: wrap;
-      margin-bottom: 10px;
-    }
-
-    .reason-chip {
-      font-size: 0.74rem;
-      padding: 4px 9px;
-      border-radius: 999px;
-      border: 1px solid var(--border-strong);
-      background: #F8FAFC;
-      color: var(--text-secondary);
-      cursor: pointer;
-    }
-    .reason-chip:hover { border-color: var(--azure-600); color: var(--azure-600); }
-
-    /* Footer */
-    .footer {
-      background: var(--surface);
-      border-top: 1px solid var(--border);
-      margin-top: auto;
-    }
-
-    .footer-inner {
-      max-width: 1440px;
-      margin: 0 auto;
-      padding: 14px 28px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-      font-size: 0.8rem;
-      color: var(--text-muted);
-    }
-
-    .footer-right {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      flex-wrap: wrap;
-    }
-
-    .version-tag {
-      font-family: var(--font-mono);
-      font-size: 0.78rem;
-      font-weight: 600;
-      color: var(--text-secondary);
-      background: var(--slate-bg);
-      padding: 5px 11px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-    }
-
-    .btn-logout {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 14px;
-      border-radius: 6px;
-      font-size: 0.8rem;
-      font-weight: 600;
-      text-decoration: none;
-      color: #991B1B;
-      background: #FEF2F2;
-      border: 1px solid #FECACA;
-      transition: background 0.15s ease;
-    }
-
-    .btn-logout:hover { background: #FEE2E2; }
-
-    .empty-state {
-      text-align: center;
-      padding: 42px 20px;
-      color: var(--text-muted);
-      font-size: 0.9rem;
-    }
-
-    .skip-link {
-      position: absolute;
-      z-index: 3;
-      left: 16px;
-      top: 12px;
-      transform: translateY(-150%);
-      background: #fff;
-      color: var(--text-primary);
-      padding: 10px 16px;
-      border-radius: 8px;
-    }
-
+    a { color: var(--accent); }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+    .skip-link { position: absolute; inset: 12px auto auto 12px; transform: translateY(-200%); z-index: 10; padding: 10px 16px; background: var(--surface); }
     .skip-link:focus { transform: none; }
-    :focus-visible { outline: 3px solid #2d76eb; outline-offset: 3px; }
-
     .topbar {
-      background: #101d34;
-      box-shadow: none;
+      grid-column: 1 / -1;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface);
+      position: relative;
+      z-index: 3;
     }
 
-    .topbar-inner, .tabbar, .main, .footer-inner { max-width: 1380px; }
-    .main { padding-top: 30px; }
-    .footer-inner { justify-content: flex-end; }
-
-    .workspace-header {
+    .topbar-inner { min-height: 72px; padding: 12px 32px; display: flex; justify-content: space-between; align-items: center; gap: 20px; }
+    .brand-group, .user-panel, .user-chip { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .brand-logo { display: grid; place-items: center; flex: 0 0 36px; height: 36px; background: var(--accent); color: var(--on-accent); border-radius: 8px; }
+    .brand-title { margin: 0; font-size: 0.98rem; font-weight: 700; letter-spacing: -0.016em; }
+    .brand-subtitle { margin: 0; color: var(--text-muted); font-size: 0.73rem; }
+    .user-panel { gap: 18px; }
+    .user-avatar { display: grid; place-items: center; width: 34px; height: 34px; background: var(--accent-soft); color: var(--accent); border-radius: 50%; font-weight: 700; font-size: 0.72rem; text-transform: uppercase; flex: none; }
+    .user-meta { display: grid; min-width: 0; }
+    .user-email { font-weight: 600; font-size: 0.81rem; overflow-wrap: anywhere; }
+    .user-auth-source { font-size: 0.72rem; color: var(--text-muted); }
+    .role-badge { color: var(--accent); background: var(--accent-soft); border-radius: 5px; font-size: 0.72rem; font-weight: 650; padding: 3px 7px; justify-self: start; }
+    .preferences { display: flex; gap: 9px; align-items: center; }
+    .preferences select { width: auto; min-height: 36px; padding: 5px 9px; font-size: 0.78rem; }
+    .preference-button { min-height: 36px; padding: 4px 10px; }
+    .tabbar-wrap { grid-row: 2 / 4; background: var(--surface); border-right: 1px solid var(--line); }
+    .tabbar { display: grid; gap: 4px; padding: 25px 14px; position: sticky; top: 0; }
+    .tab-link {
       display: flex;
-      flex-wrap: wrap;
       align-items: center;
-      justify-content: space-between;
-      gap: 16px 28px;
-      margin-bottom: 22px;
-    }
-
-    .workspace-header h2 {
-      margin: 0;
-      font-size: clamp(1.85rem, 4vw, 2.7rem);
-      line-height: 1.1;
-      letter-spacing: -0.048em;
-    }
-
-    .workspace-header p {
+      gap: 11px;
+      min-height: 43px;
+      padding: 10px 13px;
+      border: 1px solid transparent;
+      border-radius: 7px;
       color: var(--text-secondary);
-      font-size: 0.94rem;
-      margin: 9px 0 0;
+      font-size: 0.84rem;
+      font-weight: 600;
+      text-decoration: none;
     }
-
-    .workspace-action {
-      background: #1554ce;
-      color: #fff;
-      min-height: 42px;
-      padding-inline: 16px;
+    .tab-link svg { width: 17px; height: 17px; flex: none; }
+    .tab-link:hover { background: var(--hover); }
+    .tab-link.active { border-color: var(--line); color: var(--accent); background: var(--accent-soft); }
+    .main { width: 100%; max-width: 1550px; margin: 0 auto; padding: 38px clamp(22px, 3.3vw, 54px); }
+    .workspace-header { display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 16px 25px; margin: 0 0 26px; }
+    .workspace-header h2 { font-size: clamp(2rem, 4vw, 3.1rem); letter-spacing: -0.055em; line-height: 1.05; margin: 0; font-weight: 700; }
+    .workspace-header p { color: var(--text-secondary); margin: 9px 0 0; max-width: 58ch; }
+    .flash-stack { display: grid; gap: 8px; margin-bottom: 18px; }
+    .flash { padding: 11px 14px; border: 1px solid var(--line); border-radius: 7px; }
+    .flash.success { background: var(--success-bg); color: var(--success); }
+    .flash.error { background: var(--danger-bg); color: var(--danger); }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: 12px; background: var(--surface); margin: 0 0 28px; }
+    .kpi-card { padding: 16px clamp(14px, 2.4vw, 25px); min-width: 0; border-inline-end: 1px solid var(--line); }
+    .kpi-card:last-child { border-inline-end: 0; }
+    .kpi-label { color: var(--text-secondary); font-size: 0.79rem; font-weight: 630; }
+    .kpi-value { font-size: 2rem; font-weight: 690; line-height: 1.2; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; margin-top: 5px; }
+    .kpi-head { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
+    .kpi-card.pending .kpi-value { color: var(--warning); }
+    .kpi-card.approved .kpi-value { color: var(--success); }
+    .kpi-card.rejected .kpi-value { color: var(--danger); }
+    .card, .arch-card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
+    .card-header, .modal-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 18px 20px; border-bottom: 1px solid var(--line); }
+    .card-title, .modal-header h3, .arch-card h3 { margin: 0; font-size: 1.04rem; line-height: 1.3; letter-spacing: -0.015em; }
+    .card-subtitle { margin: 5px 0 0; color: var(--text-secondary); font-size: 0.8rem; }
+    .card-body, .modal-body { padding: 20px; }
+    .form-group { margin-bottom: 14px; min-width: 0; }
+    .form-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    label { display: block; margin-bottom: 5px; color: var(--text-primary); font-size: 0.82rem; font-weight: 630; }
+    input[type="text"], textarea, select {
+      width: 100%;
+      border: 1px solid var(--strong-line);
+      border-radius: 6px;
+      min-height: 40px;
+      padding: 8px 10px;
+      background: var(--surface);
+      color: var(--text-primary);
+      font: inherit;
     }
-
-    .workspace-action:hover { background: #103f9f; }
-    .workspace-action span { font-size: 1.3em; line-height: 1; }
-    .kpi-grid { gap: 14px; margin-bottom: 24px; }
-    .kpi-card { padding: 15px 18px; }
-    .kpi-card::before { display: none; }
-    .kpi-value { font-variant-numeric: tabular-nums; }
-    .workspace-grid { grid-template-columns: minmax(0, 1fr); }
-    .request-list-header { flex-wrap: wrap; }
-    .request-list-header .card-title { font-size: 1.18rem; }
-
+    input::placeholder, textarea::placeholder { color: var(--text-muted); }
+    textarea { min-height: 86px; resize: vertical; }
+    .btn, .reason-chip, .btn-logout {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      min-height: 38px;
+      padding: 7px 12px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      font: 650 0.82rem/1.3 var(--font-sans);
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .workspace-action { min-height: 42px; padding-inline: 17px; background: var(--accent); color: var(--on-accent); }
+    .workspace-action:hover { background: var(--accent-hover); }
+    .workspace-action span { font-size: 1.2em; }
+    .btn-secondary, .reason-chip, .btn-logout { border-color: var(--strong-line); background: var(--surface); color: var(--text-primary); }
+    .btn-secondary:hover, .reason-chip:hover, .btn-logout:hover { background: var(--hover); }
+    .btn-approve { background: var(--success-bg); color: var(--success); }
+    .btn-reject { background: var(--danger-bg); color: var(--danger); }
+    .btn-approve:hover, .btn-reject:hover { border-color: currentColor; }
+    button:disabled { cursor: not-allowed; opacity: 0.55; }
     .export-menu { position: relative; }
     .export-menu summary { list-style: none; }
     .export-menu summary::-webkit-details-marker { display: none; }
-    .export-menu summary::after { content: "▾"; margin-left: 4px; }
+    .export-menu summary::after { content: "▾"; }
+    .export-options { position: absolute; z-index: 2; inset: calc(100% + 7px) 0 auto auto; min-width: 150px; padding: 5px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; box-shadow: var(--shadow); }
+    .export-options a { display: block; padding: 8px 9px; border-radius: 5px; text-decoration: none; font-weight: 600; }
+    .export-options a:hover { background: var(--hover); }
+    .filter-bar, .filter-pills, .search-form { display: flex; align-items: center; gap: 8px; }
+    .filter-bar { flex-wrap: wrap; justify-content: space-between; padding: 12px 20px; }
+    .filter-pills { flex-wrap: wrap; }
+    .pill { color: var(--text-secondary); border: 1px solid transparent; border-radius: 6px; padding: 6px 10px; text-decoration: none; font-size: 0.8rem; font-weight: 630; }
+    .pill.active { color: var(--accent); background: var(--accent-soft); }
+    .pill:hover { border-color: var(--strong-line); }
+    .search-form .search-input { width: min(19vw, 220px); min-width: 120px; min-height: 38px; font-size: 0.82rem; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.81rem; }
+    thead th { text-align: left; padding: 10px 14px; border-block: 1px solid var(--line); background: var(--subtle); color: var(--text-secondary); font-size: 0.73rem; font-weight: 680; }
+    tbody td { padding: 13px 14px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+    tbody tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: var(--subtle); }
+    .mono, .req-code { font-family: var(--font-mono); font-size: 0.73rem; }
+    .req-code { white-space: nowrap; font-weight: 700; color: var(--accent); }
+    .sub-text { display: block; margin-top: 3px; color: var(--text-muted); font-size: 0.73rem; }
+    .request-table summary { cursor: pointer; color: var(--accent); }
+    .request-table details p { margin: 4px 0; }
+    .justification-cell { max-width: 245px; }
+    .decision-cell { min-width: 140px; }
+    .status-badge, .priority-tag, .event-badge, .webhook-pill {
+      display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 5px;
+      font-size: 0.72rem; line-height: 1.4; font-weight: 650; color: var(--text-secondary); background: var(--subtle);
+    }
+    .priority-tag { margin-top: 3px; }
+    .status-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    .status-approved, .event-badge.approve, .webhook-pill.sent { color: var(--success); background: var(--success-bg); }
+    .status-pending, .priority-tag.high { color: var(--warning); background: var(--warning-bg); }
+    .status-rejected, .priority-tag.urgent, .event-badge.reject, .webhook-pill.err { color: var(--danger); background: var(--danger-bg); }
+    .event-badge.create, .webhook-pill.ready { color: var(--accent); background: var(--accent-soft); }
+    .decision-box { margin-top: 6px; color: var(--text-secondary); font-size: 0.75rem; }
+    .action-stack { display: flex; flex-wrap: wrap; gap: 5px; }
+    .action-stack .btn { min-height: 29px; padding: 4px 7px; font-size: 0.74rem; }
+    .empty-state { padding: 34px 18px; text-align: center; color: var(--text-secondary); }
+    .teams-grid { display: grid; grid-template-columns: minmax(245px, 1fr) minmax(0, 1.65fr); gap: 18px; align-items: start; }
+    .event-list { max-height: 560px; overflow: auto; }
+    .event-item { display: block; width: 100%; padding: 12px 16px; font: inherit; text-align: left; background: var(--surface); color: var(--text-primary); border: 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+    .event-item:hover, .event-item.selected { background: var(--hover); }
+    .event-item.selected { box-shadow: inset 3px 0 var(--accent); }
+    .event-top { display: flex; align-items: center; justify-content: space-between; gap: 5px; flex-wrap: wrap; }
+    .teams-preview-shell { padding: 14px; border: 1px solid var(--line); border-radius: 7px; background: var(--subtle); }
+    .teams-card-mock { padding: 12px; border-inline-start: 3px solid var(--accent); border-radius: 5px; background: var(--surface); }
+    .teams-card-kicker { color: var(--text-muted); font-size: 0.68rem; font-weight: 700; }
+    .teams-card-title { margin: 5px 0 10px; font-size: 0.95rem; font-weight: 650; }
+    .teams-facts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 4px 8px; font-size: 0.75rem; margin-bottom: 8px; }
+    .teams-fact-k { color: var(--text-muted); }
+    .teams-fact-v { overflow-wrap: anywhere; }
+    .json-viewer { background: var(--subtle); color: var(--text-primary); font: 0.76rem/1.6 var(--font-mono); border: 1px solid var(--line); border-radius: 7px; padding: 12px; overflow: auto; max-height: 330px; margin-bottom: 0; }
+    .arch-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px; }
+    .arch-card { padding: 19px; }
+    .arch-card-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+    .arch-card p { color: var(--text-secondary); font-size: 0.85rem; }
+    .arch-meta-list { margin: 12px 0; font-size: 0.81rem; }
+    .arch-meta-list div { display: flex; justify-content: space-between; gap: 14px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+    .arch-meta-list dt { color: var(--text-secondary); }
+    .arch-meta-list dd { margin: 0; font-weight: 600; text-align: right; overflow-wrap: anywhere; }
+    .request-dialog, .decision-dialog { width: min(550px, calc(100% - 30px)); max-height: calc(100dvh - 30px); padding: 0; color: var(--text-primary); background: var(--surface); border: 1px solid var(--line); border-radius: 13px; box-shadow: var(--shadow); }
+    .request-dialog::backdrop, .decision-dialog::backdrop { background: rgb(9 22 16 / 64%); }
+    .modal-close { width: 34px; height: 34px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text-primary); font-size: 1.2rem; cursor: pointer; }
+    .modal-footer, .composer-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+    .modal-footer { border-top: 1px solid var(--line); padding: 13px 20px; }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 5px; margin: 0 0 13px; }
+    .reason-chip { min-height: 30px; font-size: 0.75rem; padding: 4px 8px; }
+    .footer { grid-column: 2; border-top: 1px solid var(--line); }
+    .footer-inner { padding: 12px clamp(22px, 3.3vw, 54px); }
+    .footer-right { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .version-tag { font-size: 0.72rem; color: var(--text-muted); }
+    .btn-logout { min-height: 33px; font-size: 0.75rem; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 
-    .export-options {
-      position: absolute;
-      inset: calc(100% + 6px) 0 auto auto;
-      min-width: 168px;
-      padding: 5px;
-      z-index: 2;
-      background: #fff;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-md);
-      box-shadow: var(--shadow-md);
+    @media (max-width: 1080px) {
+      body { grid-template-columns: 176px minmax(0, 1fr); }
+      .topbar-inner { padding-inline: 20px; }
+      .teams-grid { grid-template-columns: 1fr; }
+      .event-list { max-height: 300px; }
     }
 
-    .export-options a {
-      display: block;
-      border-radius: 5px;
-      padding: 9px 12px;
-      color: var(--text-primary);
-      font-size: 0.84rem;
-      text-decoration: none;
-    }
-
-    .export-options a:hover, .export-options a:focus-visible { background: var(--azure-50); }
-    .request-table td { overflow-wrap: anywhere; }
-    .request-table .req-code { white-space: nowrap; }
-    .justification-cell { max-width: 250px; }
-    .decision-cell { min-width: 165px; }
-    .request-table summary { cursor: pointer; color: var(--azure-800); }
-    .request-table details p { margin-block: 5px; }
-
-    .request-dialog, .decision-dialog {
-      width: min(560px, calc(100% - 32px));
-      max-height: calc(100dvh - 32px);
-      padding: 0;
-      color: var(--text-primary);
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      box-shadow: 0 20px 65px rgba(7, 19, 36, 0.24);
-    }
-
-    .request-dialog::backdrop, .decision-dialog::backdrop { background: rgb(7 19 36 / 63%); }
-    .decision-dialog .modal-card { width: 100%; max-width: none; border: 0; box-shadow: none; }
-    .composer-actions { display: flex; justify-content: flex-end; gap: 8px; }
-    button:disabled { opacity: 0.55; cursor: not-allowed; }
-    button.event-item { display: block; width: 100%; text-align: left; font: inherit; }
-
-    @media (max-width: 760px) {
-      .request-table thead {
-        position: absolute;
-        width: 1px;
-        height: 1px;
-        overflow: hidden;
-        clip-path: inset(50%);
-      }
-
-      .request-table tbody, .request-table tr { display: block; }
-      .request-table tbody tr { border-top: 1px solid var(--border); padding: 8px 0; }
-      .request-table tbody tr:first-child { border-top: 0; }
-      .request-table tbody td {
-        display: block;
-        border: 0;
-        min-width: 0;
-        max-width: none;
-        padding: 6px 16px;
-      }
-
-      .request-table td::before {
-        display: block;
-        content: attr(data-label);
-        color: var(--text-muted);
-        font-size: 0.71rem;
-        font-weight: 700;
-        margin-bottom: 2px;
-      }
-
-      .request-table td:last-child:not(:has(button)) { padding-bottom: 0; }
-      .request-table td[data-label="Actions"]:not(:has(button)) { display: none; }
-      .search-form { width: 100%; }
-      .search-form .search-input { flex: 1; min-width: 0; }
-      .topbar-inner { gap: 12px; }
-      .user-email { overflow-wrap: anywhere; }
-    }
-
-    @media (max-width: 1120px) {
-      .teams-grid {
-        grid-template-columns: 1fr;
-      }
-      .arch-grid {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-      }
-    }
-
-    @media (max-width: 720px) {
-      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    @media (max-width: 820px) {
+      body { grid-template: auto auto 1fr auto / minmax(0, 1fr); }
+      .tabbar-wrap { grid-row: 2; border-right: 0; border-bottom: 1px solid var(--line); }
+      .tabbar { display: flex; gap: 5px; overflow: auto; padding: 6px 13px; }
+      .tab-link { white-space: nowrap; min-height: 38px; padding: 7px 10px; }
+      .main { padding: 24px 16px; }
+      .footer { grid-column: 1; }
+      .footer-inner { padding-inline: 16px; }
       .arch-grid { grid-template-columns: 1fr; }
-      .topbar-inner, .tabbar, .main, .footer-inner { padding-left: 16px; padding-right: 16px; }
+    }
+
+    @media (max-width: 640px) {
+      .topbar-inner { flex-wrap: wrap; padding: 12px 16px; gap: 12px; }
+      .user-panel { width: 100%; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+      .topbar .user-avatar { display: none; }
+      .workspace-header { margin-bottom: 18px; }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 19px; }
+      .kpi-card:nth-child(2) { border-inline-end: 0; }
+      .kpi-card:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
+      .kpi-value { font-size: 1.7rem; }
+      .card-header, .filter-bar { padding-inline: 13px; }
+      .search-form, .search-form .search-input { width: 100%; }
+      .request-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+      .request-table tbody, .request-table tbody tr { display: block; }
+      .request-table tbody tr { border-top: 1px solid var(--line); padding: 7px 0; }
+      .request-table tbody td { display: block; min-width: 0; max-width: none; padding: 5px 13px; border: 0; }
+      .request-table td::before { display: block; content: attr(data-label); color: var(--text-muted); font-size: 0.69rem; font-weight: 650; }
+      .request-table td[data-actions]:not(:has(button)) { display: none; }
     }
   </style>
 </head>
 <body>
-  <a class="skip-link" href="#main-content">Skip to content</a>
-  <!-- Header -->
+  <a class="skip-link" href="#main-content">{{ tr("Skip to content") }}</a>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand-group">
         <div class="brand-logo" aria-hidden="true">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/>
-            <path d="M9 12l2 2 4-4"/>
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="4"/>
+            <path d="M7.5 12l3 3 6-6"/>
           </svg>
         </div>
         <div>
-          <h1 class="brand-title">{{ app_title }}</h1>
-          <p class="brand-subtitle">{{ app_subtitle }}</p>
+          <h1 class="brand-title">{{ tr(app_title) }}</h1>
+          <p class="brand-subtitle">{{ tr(app_subtitle) }}</p>
         </div>
       </div>
 
       <div class="user-panel">
+        <form class="preferences" method="POST" action="{{ url_for('set_preferences') }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="tab" value="{{ active_tab }}">
+          <input type="hidden" name="status" value="{{ status_filter }}">
+          <input type="hidden" name="q" value="{{ search_query }}">
+          <label class="sr-only" for="locale">{{ tr("Language") }}</label>
+          <select id="locale" name="locale" onchange="this.form.requestSubmit()">
+            <option value="en" lang="en" {% if locale == 'en' %}selected{% endif %}>English</option>
+            <option value="tr" lang="tr" {% if locale == 'tr' %}selected{% endif %}>Türkçe</option>
+          </select>
+          <label class="sr-only" for="theme">{{ tr("Appearance") }}</label>
+          <select id="theme" name="theme" onchange="this.form.requestSubmit()">
+            <option value="light" {% if theme == 'light' %}selected{% endif %}>{{ tr("Light") }}</option>
+            <option value="dark" {% if theme == 'dark' %}selected{% endif %}>{{ tr("Dark") }}</option>
+          </select>
+          <noscript><button type="submit" class="btn btn-secondary preference-button">{{ tr("Apply preferences") }}</button></noscript>
+        </form>
         <div class="user-chip">
-          <div class="user-avatar">{{ user.display_name[:2] }}</div>
+          <div class="user-avatar" aria-hidden="true">{{ user.display_name[:2] }}</div>
           <div class="user-meta">
             <span class="user-email">{{ user.email }}</span>
-            <span class="user-auth-source">{{ user.auth_source }}</span>
+            <span class="role-badge">{{ tr(user.role_label) }}</span>
           </div>
         </div>
-        {% if user.is_approver %}
-          <span class="role-badge approver">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-              <path d="M12 2l3 6 6 .9-4.5 4.4 1 6.2L12 16.5 6.5 19.5l1-6.2L3 8.9 9 8z"/>
-            </svg>
-            Approver
-          </span>
-        {% else %}
-          <span class="role-badge user">Requester</span>
-        {% endif %}
       </div>
     </div>
   </header>
 
-  <!-- Navigation -->
-  <nav class="tabbar-wrap" aria-label="Portal navigation">
+  <nav class="tabbar-wrap" aria-label="{{ tr('Portal navigation') }}">
     <div class="tabbar">
       <a href="{{ url_for('index', tab='requests') }}" class="tab-link {% if active_tab == 'requests' %}active{% endif %}" {% if active_tab == 'requests' %}aria-current="page"{% endif %}>
-        Requests
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="5" y="4" width="14" height="16" rx="2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
+        {{ tr("Requests") }}
       </a>
       {% if user.is_approver %}
         <a href="{{ url_for('index', tab='teams') }}" class="tab-link {% if active_tab == 'teams' %}active{% endif %}" {% if active_tab == 'teams' %}aria-current="page"{% endif %}>
-          Teams activity
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M5 6h14v10h-7l-4 3v-3H5zM8 10h8M8 13h5"/></svg>
+          {{ tr("Teams activity") }}
         </a>
         <a href="{{ url_for('index', tab='architecture') }}" class="tab-link {% if active_tab == 'architecture' %}active{% endif %}" {% if active_tab == 'architecture' %}aria-current="page"{% endif %}>
-          Architecture
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="9" y="3" width="6" height="6" rx="1"/><rect x="3" y="15" width="6" height="6" rx="1"/><rect x="15" y="15" width="6" height="6" rx="1"/><path d="M12 9v3m-6 3v-3h12v3"/></svg>
+          {{ tr("Architecture") }}
         </a>
       {% endif %}
     </div>
@@ -2652,42 +2022,38 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     {% if active_tab == 'requests' %}
       <section class="workspace-header" aria-labelledby="workspace-title">
         <div>
-          <h2 id="workspace-title">{{ 'Access requests' if user.is_approver else 'My access requests' }}</h2>
-          <p>{{ 'Review requests and manage decisions across your organization.' if user.is_approver
-                 else 'Request access to cloud resources and track your approvals.' }}</p>
+          <h2 id="workspace-title">{{ tr('Access requests' if user.is_approver else 'My access requests') }}</h2>
+          <p>{{ tr('Review requests and manage decisions across your organization.' if user.is_approver
+                 else 'Request access to cloud resources and track your approvals.') }}</p>
         </div>
         <button class="btn workspace-action" type="button" id="new-request-button">
-          <span aria-hidden="true">+</span> New request
+          <span aria-hidden="true">+</span> {{ tr("New request") }}
         </button>
       </section>
 
       <!-- Request summary -->
-      <section class="kpi-grid" aria-label="Request summary">
+      <section class="kpi-grid" aria-label="{{ tr('Request summary') }}">
         <div class="kpi-card">
           <div class="kpi-head">
-            <span class="kpi-label">Total requests</span>
-            <span class="kpi-icon">Σ</span>
+            <span class="kpi-label">{{ tr("Total requests") }}</span>
           </div>
           <div class="kpi-value">{{ kpi.total }}</div>
         </div>
         <div class="kpi-card pending">
           <div class="kpi-head">
-            <span class="kpi-label">Pending</span>
-            <span class="kpi-icon">◷</span>
+            <span class="kpi-label">{{ tr("Pending") }}</span>
           </div>
           <div class="kpi-value">{{ kpi.pending }}</div>
         </div>
         <div class="kpi-card approved">
           <div class="kpi-head">
-            <span class="kpi-label">Approved</span>
-            <span class="kpi-icon">✓</span>
+            <span class="kpi-label">{{ tr("Approved") }}</span>
           </div>
           <div class="kpi-value">{{ kpi.approved }}</div>
         </div>
         <div class="kpi-card rejected">
           <div class="kpi-head">
-            <span class="kpi-label">Rejected</span>
-            <span class="kpi-icon">✕</span>
+            <span class="kpi-label">{{ tr("Rejected") }}</span>
           </div>
           <div class="kpi-value">{{ kpi.rejected }}</div>
         </div>
@@ -2695,78 +2061,78 @@ PORTAL_HTML = r"""<!DOCTYPE html>
 
       <dialog class="request-dialog" id="request-dialog" aria-labelledby="composer-title">
         <div class="card-header">
-          <h2 class="card-title" id="composer-title">New access request</h2>
-          <button type="button" class="modal-close" aria-label="Close" data-close-composer>×</button>
+          <h2 class="card-title" id="composer-title">{{ tr("New access request") }}</h2>
+          <button type="button" class="modal-close" aria-label="{{ tr('Close') }}" data-close-composer>×</button>
         </div>
         <div class="card-body">
             <form method="POST" action="{{ url_for('create_request') }}">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
 
               <div class="form-group">
-                <label for="target_system">Target system</label>
+                <label for="target_system">{{ tr("Target system") }}</label>
                 <select id="target_system" name="target_system" required autofocus>
                   {% for sys_opt in target_systems %}
-                    <option value="{{ sys_opt }}">{{ sys_opt }}</option>
+                    <option value="{{ sys_opt }}">{{ tr(sys_opt) }}</option>
                   {% endfor %}
                 </select>
               </div>
 
               <div class="form-group">
-                <label for="resource_detail">Resource, subscription, or Entra ID group</label>
+                <label for="resource_detail">{{ tr("Resource, subscription, or Entra ID group") }}</label>
                 <input
                   id="resource_detail"
                   name="resource_detail"
                   type="text"
                   minlength="2"
                   maxlength="180"
-                  placeholder="e.g. sub-prod-emea / SG-Cloud-Platform"
+                  placeholder="{{ tr('e.g. sub-prod-emea / SG-Cloud-Platform') }}"
                   required
                 />
               </div>
 
               <div class="form-row-2">
                 <div class="form-group">
-                  <label for="access_level">Access role</label>
+                  <label for="access_level">{{ tr("Access role") }}</label>
                   <select id="access_level" name="access_level" required>
                     {% for lvl in access_levels %}
-                      <option value="{{ lvl }}">{{ lvl }}</option>
+                      <option value="{{ lvl }}">{{ tr(lvl) }}</option>
                     {% endfor %}
                   </select>
                 </div>
                 <div class="form-group">
-                  <label for="duration">Duration</label>
+                  <label for="duration">{{ tr("Duration") }}</label>
                   <select id="duration" name="duration" required>
                     {% for dur in durations %}
-                      <option value="{{ dur }}">{{ dur }}</option>
+                      <option value="{{ dur }}">{{ tr(dur) }}</option>
                     {% endfor %}
                   </select>
                 </div>
               </div>
 
               <div class="form-group">
-                <label for="priority">Priority</label>
+                <label for="priority">{{ tr("Priority") }}</label>
                 <select id="priority" name="priority" required>
                   {% for pri in priorities %}
-                    <option value="{{ pri }}">{{ pri }}</option>
+                    <option value="{{ pri }}">{{ tr(pri) }}</option>
                   {% endfor %}
                 </select>
               </div>
 
               <div class="form-group">
-                <label for="justification">Business justification</label>
+                <label for="justification">{{ tr("Business justification") }}</label>
                 <textarea
                   id="justification"
                   name="justification"
                   minlength="10"
                   maxlength="1000"
-                  placeholder="Explain why access is needed and include a ticket reference if available."
+                  placeholder="{{ tr('Explain why access is needed and include a ticket reference if available.') }}"
                   required
                 ></textarea>
               </div>
 
               <div class="composer-actions">
-                <button type="button" class="btn btn-secondary" data-close-composer>Cancel</button>
-                <button type="submit" class="btn workspace-action">Submit request</button>
+                <button type="button" class="btn btn-secondary" data-close-composer>{{ tr("Cancel") }}</button>
+                <button type="submit" class="btn workspace-action">{{ tr("Submit request") }}</button>
               </div>
             </form>
         </div>
@@ -2783,13 +2149,13 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       <section class="workspace-grid" aria-labelledby="request-list-title">
         <div class="card">
           <div class="card-header request-list-header">
-            <h2 class="card-title" id="request-list-title">{{ 'Request queue' if user.is_approver else 'Request history' }}</h2>
+            <h2 class="card-title" id="request-list-title">{{ tr('Request queue' if user.is_approver else 'Request history') }}</h2>
             {% if user.is_approver %}
               <details class="export-menu">
-                <summary class="btn btn-secondary">Export audit data</summary>
-                <div class="export-options" aria-label="Download all requests">
-                  <a href="{{ url_for('audit_export', export_format='csv') }}">Download CSV</a>
-                  <a href="{{ url_for('audit_export', export_format='json') }}">Download JSON</a>
+                <summary class="btn btn-secondary">{{ tr("Export audit data") }}</summary>
+                <div class="export-options" aria-label="{{ tr('Download all requests') }}">
+                  <a href="{{ url_for('audit_export', export_format='csv') }}">{{ tr("Download CSV") }}</a>
+                  <a href="{{ url_for('audit_export', export_format='json') }}">{{ tr("Download JSON") }}</a>
                 </div>
               </details>
             {% endif %}
@@ -2801,7 +2167,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                 <a
                   href="{{ url_for('index', tab='requests', status=st, q=search_query) }}"
                   class="pill {% if status_filter == st %}active{% endif %}"
-                >{{ st }}</a>
+                >{{ tr(st) }}</a>
               {% endfor %}
             </div>
             <form class="search-form" method="GET" action="{{ url_for('index') }}">
@@ -2812,83 +2178,83 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                 type="text"
                 name="q"
                 value="{{ search_query }}"
-                aria-label="Search requests"
-                placeholder="Search requests"
+                aria-label="{{ tr('Search requests') }}"
+                placeholder="{{ tr('Search requests') }}"
               />
-              <button type="submit" class="btn btn-secondary" style="padding: 6px 12px; font-size: 0.8rem;">Search</button>
+              <button type="submit" class="btn btn-secondary" style="padding: 6px 12px; font-size: 0.8rem;">{{ tr("Search") }}</button>
             </form>
           </div>
 
           <div class="table-wrap request-table">
             {% if requests_list %}
-              <table aria-label="Access requests">
+              <table aria-label="{{ tr('Access requests') }}">
                 <thead>
                   <tr>
-                    <th scope="col">Request</th>
-                    <th scope="col">Requester</th>
-                    <th scope="col">Resource and access</th>
-                    <th scope="col">Business justification</th>
-                    <th scope="col">Decision</th>
+                    <th scope="col">{{ tr("Request") }}</th>
+                    <th scope="col">{{ tr("Requester") }}</th>
+                    <th scope="col">{{ tr("Resource and access") }}</th>
+                    <th scope="col">{{ tr("Business justification") }}</th>
+                    <th scope="col">{{ tr("Decision") }}</th>
                     {% if user.is_approver %}
-                      <th scope="col">Actions</th>
+                      <th scope="col">{{ tr("Actions") }}</th>
                     {% endif %}
                   </tr>
                 </thead>
                 <tbody>
                   {% for r in requests_list %}
                     <tr>
-                      <td data-label="Request">
+                      <td data-label="{{ tr('Request') }}">
                         <span class="req-code">{{ r.request_code }}</span>
                         <span class="sub-text mono">{{ r.created_at }}</span>
                       </td>
-                      <td data-label="Requester">
+                      <td data-label="{{ tr('Requester') }}">
                         <strong>{{ r.requester_email }}</strong>
                         {% if r.priority == 'Urgent' %}
-                          <span class="priority-tag urgent">{{ r.priority }}</span>
+                          <span class="priority-tag urgent">{{ tr(r.priority) }}</span>
                         {% elif r.priority == 'High' %}
-                          <span class="priority-tag high">{{ r.priority }}</span>
+                          <span class="priority-tag high">{{ tr(r.priority) }}</span>
                         {% else %}
-                          <span class="priority-tag">{{ r.priority }}</span>
+                          <span class="priority-tag">{{ tr(r.priority) }}</span>
                         {% endif %}
                       </td>
-                      <td data-label="Resource and access">
-                        <strong>{{ r.target_system }}</strong>
+                      <td data-label="{{ tr('Resource and access') }}">
+                        <strong>{{ tr(r.target_system) }}</strong>
                         <span class="sub-text mono">{{ r.resource_detail }}</span>
-                        <span class="sub-text">{{ r.access_level }} · {{ r.duration }}</span>
+                        <span class="sub-text">{{ tr(r.access_level) }} · {{ tr(r.duration) }}</span>
                         <details class="sub-text">
-                          <summary>RBAC / PIM guidance</summary>
+                          <summary>{{ tr("RBAC / PIM guidance") }}</summary>
                           <p>{{ r.security_note }} {{ r.duration_note }}</p>
                         </details>
                         {% if r.estimated_end_utc %}
-                          <span class="sub-text">Estimated expiry · {{ r.estimated_end_utc }}</span>
+                          <span class="sub-text">{{ tr("Estimated expiry") }} · {{ r.estimated_end_utc }}</span>
                         {% endif %}
                       </td>
-                      <td data-label="Business justification" class="justification-cell">
+                      <td data-label="{{ tr('Business justification') }}" class="justification-cell">
                         {{ r.justification }}
                       </td>
-                      <td data-label="Decision" class="decision-cell">
+                      <td data-label="{{ tr('Decision') }}" class="decision-cell">
                         {% if r.status == 'Pending' %}
-                          <span class="status-badge status-pending"><span class="status-dot"></span>Pending</span>
+                          <span class="status-badge status-pending"><span class="status-dot"></span>{{ tr("Pending") }}</span>
                         {% elif r.status == 'Approved' %}
-                          <span class="status-badge status-approved"><span class="status-dot"></span>Approved</span>
+                          <span class="status-badge status-approved"><span class="status-dot"></span>{{ tr("Approved") }}</span>
                           <div class="decision-box approved">
-                            <div><strong>Approved by:</strong> {{ r.decision_by }}</div>
+                            <div><strong>{{ tr("Approved by:") }}</strong> {{ r.decision_by }}</div>
                             {% if r.decision_note %}
-                              <div><strong>Note:</strong> {{ r.decision_note }}</div>
+                              <div><strong>{{ tr("Note:") }}</strong> {{ r.decision_note }}</div>
                             {% endif %}
                             <div class="mono" style="margin-top:2px; opacity:0.8;">{{ r.decision_at }}</div>
                           </div>
                         {% else %}
-                          <span class="status-badge status-rejected"><span class="status-dot"></span>Rejected</span>
+                          <span class="status-badge status-rejected"><span class="status-dot"></span>{{ tr("Rejected") }}</span>
                           <div class="decision-box rejected">
-                            <div><strong>Rejected by:</strong> {{ r.decision_by }}</div>
-                            <div><strong>Rejection reason:</strong> {{ r.rejection_reason }}</div>
+                            <div><strong>{{ tr("Rejected by:") }}</strong> {{ r.decision_by }}</div>
+                            <div><strong>{{ tr("Rejection reason:") }}</strong> {{ r.rejection_reason }}</div>
                             <div class="mono" style="margin-top:2px; opacity:0.8;">{{ r.decision_at }}</div>
                           </div>
                         {% endif %}
                       </td>
                       {% if user.is_approver %}
-                        <td data-label="Actions">
+                        <td data-actions data-label="{{ tr('Actions') }}">
                           {% if r.status == 'Pending' %}
                             <div class="action-stack">
                               <button
@@ -2899,7 +2265,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                                 data-requester="{{ r.requester_email }}"
                                 data-resource="{{ r.resource_detail }}"
                                 onclick="openApproveModal(this)"
-                              >Approve</button>
+                              >{{ tr("Approve") }}</button>
                               <button
                                 type="button"
                                 class="btn btn-reject"
@@ -2908,7 +2274,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                                 data-requester="{{ r.requester_email }}"
                                 data-resource="{{ r.resource_detail }}"
                                 onclick="openRejectModal(this)"
-                              >Reject</button>
+                              >{{ tr("Reject") }}</button>
                             </div>
                           {% endif %}
                         </td>
@@ -2919,7 +2285,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
               </table>
             {% else %}
               <div class="empty-state">
-                {{ 'No requests match the current filters.' if status_filter != 'All' or search_query else 'No requests yet.' }}
+                {{ tr('No requests match the current filters.' if status_filter != 'All' or search_query else 'No requests yet.') }}
               </div>
             {% endif %}
           </div>
@@ -2927,13 +2293,15 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       </section>
 
     {% elif active_tab == 'teams' and user.is_approver %}
-      <!-- Teams activity -->
+      <section class="workspace-header">
+        <div><h2>{{ tr("Teams activity") }}</h2></div>
+      </section>
       <section class="teams-grid">
         <div class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Event log · {{ arch.db_engine }}</h2>
-              <p class="card-subtitle">Submission and decision events with Teams delivery status.</p>
+              <h2 class="card-title">{{ tr("Event log") }} · {{ arch.db_engine }}</h2>
+              <p class="card-subtitle">{{ tr("Submission and decision events with Teams delivery status.") }}</p>
             </div>
           </div>
           <div class="event-list" id="event-list">
@@ -2947,24 +2315,24 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                   <div class="event-top">
                     <div>
                       {% if ev.event_type == 'REQUEST_CREATED' %}
-                        <span class="event-badge create">Submitted</span>
+                        <span class="event-badge create">{{ tr("Submitted") }}</span>
                       {% elif ev.event_type == 'REQUEST_APPROVED' %}
-                        <span class="event-badge approve">Approved</span>
+                        <span class="event-badge approve">{{ tr("Approved") }}</span>
                       {% else %}
-                        <span class="event-badge reject">Rejected</span>
+                        <span class="event-badge reject">{{ tr("Rejected") }}</span>
                       {% endif %}
                       <span class="req-code" style="margin-left: 6px;">{{ ev.request_code }}</span>
                     </div>
                     {% if 'Delivered' in ev.webhook_status %}
-                      <span class="webhook-pill sent">{{ ev.webhook_status }}</span>
+                      <span class="webhook-pill sent">{{ ev.webhook_label }}</span>
                     {% elif 'Error' in ev.webhook_status %}
-                      <span class="webhook-pill err">{{ ev.webhook_status }}</span>
+                      <span class="webhook-pill err">{{ ev.webhook_label }}</span>
                     {% else %}
-                      <span class="webhook-pill ready">{{ ev.webhook_status }}</span>
+                      <span class="webhook-pill ready">{{ ev.webhook_label }}</span>
                     {% endif %}
                   </div>
                   <div style="font-size: 0.8rem; color: var(--text-secondary);">
-                    <strong>Actor:</strong> {{ ev.actor_email }}
+                    <strong>{{ tr("Actor:") }}</strong> {{ ev.actor_email }}
                   </div>
                   <div class="mono" style="font-size: 0.72rem; color: var(--text-muted); margin-top: 3px;">
                     {{ ev.created_at }}
@@ -2972,7 +2340,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                 </button>
               {% endfor %}
             {% else %}
-              <div class="empty-state">No events have been recorded.</div>
+              <div class="empty-state">{{ tr("No events have been recorded.") }}</div>
             {% endif %}
           </div>
         </div>
@@ -2980,30 +2348,30 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         <div class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title" id="inspector-title">Adaptive Card inspector</h2>
-              <p class="card-subtitle" id="inspector-subtitle">Select an event to inspect its payload and delivery status.</p>
+              <h2 class="card-title" id="inspector-title">{{ tr("Adaptive Card inspector") }}</h2>
+              <p class="card-subtitle" id="inspector-subtitle">{{ tr("Select an event to inspect its payload and delivery status.") }}</p>
             </div>
             <div style="display:flex; gap:8px; align-items:center;">
               <button type="button" id="copy-json-btn" {% if not events %}disabled{% endif %} class="btn btn-secondary" onclick="copyAdaptiveJson()" style="padding:6px 12px; font-size:0.78rem;">
-                Copy JSON
+                {{ tr("Copy JSON") }}
               </button>
               <form id="replay-form" method="POST" action="" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <button type="submit" {% if not events %}disabled{% endif %} class="btn btn-secondary" style="padding:6px 12px; font-size:0.78rem;">
-                  Replay webhook
+                  {{ tr("Replay webhook") }}
                 </button>
               </form>
             </div>
           </div>
           <div class="card-body">
-            <div id="webhook-status-banner" style="padding: 10px 14px; border-radius: 8px; background: var(--azure-50); border: 1px solid #BFDBFE; font-size: 0.82rem; margin-bottom: 16px; color: #1E3A8A;">
-              Select an event to view its delivery status.
+            <div id="webhook-status-banner" style="padding: 10px 14px; border-radius: 8px; background: var(--accent-soft); border: 1px solid var(--line); font-size: 0.82rem; margin-bottom: 16px; color: var(--text-secondary);">
+              {{ tr("Select an event to view its delivery status.") }}
             </div>
 
             <!-- Teams card preview -->
             <div style="margin-bottom: 16px;">
               <div style="font-size: 0.76rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 8px;">
-                Teams message preview
+                {{ tr("Teams message preview") }}
               </div>
               <div class="teams-preview-shell">
                 <div class="teams-card-mock" id="teams-visual-preview"></div>
@@ -3034,10 +2402,10 @@ PORTAL_HTML = r"""<!DOCTYPE html>
           document.getElementById("inspector-title").textContent =
             ev.request_code + " · Adaptive Card v1.4 (" + ev.event_label + ")";
           document.getElementById("inspector-subtitle").textContent =
-            "Event #" + ev.id + " · " + ev.created_at + " · " + ev.actor_email;
+            {{ tr("Event #")|tojson }} + ev.id + " · " + ev.created_at + " · " + ev.actor_email;
 
           const banner = document.getElementById("webhook-status-banner");
-          banner.textContent = "Delivery status: " + ev.webhook_status + " — " + ev.webhook_detail;
+          banner.textContent = {{ tr("Delivery status: ")|tojson }} + ev.webhook_label + " — " + ev.webhook_display_detail;
 
           document.getElementById("replay-form").action = REPLAY_BASE + ev.id + "/replay";
 
@@ -3089,14 +2457,14 @@ PORTAL_HTML = r"""<!DOCTYPE html>
             if (justText) {
               const j = document.createElement("div");
               j.style.fontSize = "0.8rem";
-              j.style.color = "#424242";
-              j.style.borderTop = "1px solid #EDEDED";
+              j.style.color = "var(--text-secondary)";
+              j.style.borderTop = "1px solid var(--line)";
               j.style.paddingTop = "8px";
               j.textContent = justText;
               preview.appendChild(j);
             }
           } catch (e) {
-            preview.textContent = "Preview unavailable.";
+            preview.textContent = {{ tr("Preview unavailable.")|tojson }};
           }
         }
 
@@ -3107,7 +2475,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
           const markCopied = () => {
             if (!btn) return;
             const prev = btn.textContent;
-            btn.textContent = "Copied ✓";
+            btn.textContent = {{ tr("Copied ✓")|tojson }};
             setTimeout(() => { btn.textContent = prev; }, 1800);
           };
           if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -3129,157 +2497,71 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       </script>
 
     {% elif active_tab == 'architecture' and user.is_approver %}
-      <!-- Azure & Microsoft Architecture -->
-      <section class="arch-banner">
-        <div>
-          <h2 style="margin: 0 0 6px; font-size: 1.12rem;">Azure architecture</h2>
-          <p style="margin: 0; font-size: 0.85rem; color: #CBD5E1; max-width: 680px;">
-            The portal runs on Linux App Service with Gunicorn, Microsoft Entra ID, and Teams.
-            It supports Azure SQL Database and SQLite.
-          </p>
-        </div>
-        <div class="arch-flow" aria-label="Architecture flow">
-          <span class="flow-node">Microsoft Entra ID</span>
-          <span class="flow-arrow">→</span>
-          <span class="flow-node">App Service (Gunicorn)</span>
-          <span class="flow-arrow">→</span>
-          <span class="flow-node">{{ 'Azure SQL Database' if arch.db_engine == 'azure-sql' else 'SQLite (portal.db)' }}</span>
-          <span class="flow-arrow">→</span>
-          <span class="flow-node">Teams Adaptive Card</span>
-        </div>
+      <section class="workspace-header">
+        <div><h2>{{ tr("Azure architecture") }}</h2></div>
       </section>
-
       <section class="arch-grid">
-        <div class="arch-card">
+        <article class="arch-card">
           <div class="arch-card-top">
-            <h3>1. Microsoft Entra ID (Easy Auth)</h3>
-            {% if arch.easy_auth_active %}
-              <span class="status-badge status-approved"><span class="status-dot"></span>Active</span>
-            {% else %}
-              <span class="status-badge status-pending"><span class="status-dot"></span>Local session</span>
-            {% endif %}
+            <h3>{{ tr("Identity and access") }}</h3>
+            <span class="status-badge status-approved">{{ tr("Verified session" if arch.easy_auth_active else "Local session") }}</span>
           </div>
-          <p>
-            Azure App Service handles authentication and passes the authenticated identity
-            through <code class="mono">X-MS-CLIENT-PRINCIPAL-NAME</code>.
-          </p>
-          <ul class="arch-meta-list">
-            <li><span>Approver allowlist (<code class="mono">APPROVER_EMAILS</code>)</span><strong>{{ arch.approver_count }} configured</strong></li>
-            <li><span>Sign-out endpoint</span><strong class="mono">/.auth/logout</strong></li>
-            <li><span>Role enforcement</span><strong>Server-side approver checks</strong></li>
-          </ul>
-        </div>
-
-        <div class="arch-card">
+          <p>{{ tr("Microsoft Entra ID authenticates users. The approver list controls decisions and audit exports.") }}</p>
+          <dl class="arch-meta-list">
+            <div><dt>{{ tr("Identity provider") }}</dt><dd>Microsoft Entra ID</dd></div>
+            <div><dt>{{ tr("Approvers") }}</dt><dd>{{ arch.approver_count }}</dd></div>
+          </dl>
+        </article>
+        <article class="arch-card">
+          <div class="arch-card-top"><h3>{{ tr("Database and runtime") }}</h3></div>
+          <dl class="arch-meta-list">
+            <div><dt>{{ tr("Database engine") }}</dt><dd>{{ arch.db_engine }}</dd></div>
+            <div><dt>{{ tr("Hosting") }}</dt><dd>{{ arch.azure_site_name }}</dd></div>
+            <div><dt>{{ tr("Runtime") }}</dt><dd>Python {{ arch.python_version }} · Gunicorn</dd></div>
+            <div><dt>{{ tr("App Service tier") }}</dt><dd>{{ arch.azure_sku }}</dd></div>
+            <div><dt>{{ tr("Uptime") }}</dt><dd>{{ arch.uptime_sec }} s</dd></div>
+          </dl>
+          <button type="button" class="btn btn-secondary" onclick="runLiveHealthCheck()">{{ tr("Run health check") }}</button>
+          <pre id="live-health-output" class="json-viewer" hidden aria-live="polite"></pre>
+        </article>
+        <article class="arch-card">
           <div class="arch-card-top">
-            <h3>2. Access provisioning</h3>
-            <span class="status-badge status-pending"><span class="status-dot"></span>Manual</span>
+            <h3>{{ tr("Teams notifications") }}</h3>
+            <span class="status-badge status-pending">{{ tr("Webhook configured" if arch.webhook_configured else "Log only") }}</span>
           </div>
-          <p>
-            Approvals are recorded in the portal. Automatic group membership and PIM provisioning
-            require a separate integration.
-          </p>
-          <ul class="arch-meta-list">
-            <li><span>Example endpoint</span><strong class="mono">POST /groups/{id}/members</strong></li>
-            <li><span>SDK dependencies</span><strong>None</strong></li>
-            <li><span>Provisioning</span><strong>Manual</strong></li>
-          </ul>
-        </div>
-
-        <div class="arch-card">
-          <div class="arch-card-top">
-            <h3>3. Azure Key Vault &amp; App Settings</h3>
-            {% if arch.key_vault_configured or arch.custom_secret_configured %}
-              <span class="status-badge status-approved"><span class="status-dot"></span>Configured</span>
-            {% else %}
-              <span class="status-badge status-pending"><span class="status-dot"></span>Pending setup</span>
-            {% endif %}
-          </div>
-          <p>
-            Runtime configuration is supplied through App Service settings. Secret values can use
-            <code class="mono">@Microsoft.KeyVault(...)</code> references.
-          </p>
-          <ul class="arch-meta-list">
-            <li><span>CSRF &amp; Session</span><strong>HttpOnly + SameSite=Lax</strong></li>
-            <li><span>Query safety</span><strong>Parameterized queries</strong></li>
-            <li><span>Key Vault reference</span><strong>{{ 'Configured' if arch.key_vault_configured else 'Pending setup' }}</strong></li>
-          </ul>
-        </div>
-
-        <div class="arch-card">
-          <div class="arch-card-top">
-            <h3>4. Health checks and Application Insights</h3>
-            <span class="status-badge status-approved"><span class="status-dot"></span>Available</span>
-          </div>
-          <p>
-            App Service can probe the JSON health endpoint. Application Insights can be configured
-            for additional telemetry.
-          </p>
-          <ul class="arch-meta-list">
-            <li><span>Health endpoint</span><strong class="mono">GET /health (JSON)</strong></li>
-            <li><span>App Insights</span><strong>{{ 'Configured' if arch.app_insights_configured else 'Not configured' }}</strong></li>
-            <li><span>Uptime</span><strong>{{ arch.uptime_sec }} s</strong></li>
-          </ul>
-          <button type="button" class="btn btn-secondary" onclick="runLiveHealthCheck()" style="margin-top:4px;">
-            Run health check
-          </button>
-          <pre id="live-health-output" class="json-viewer" style="display:none; max-height:200px; font-size:0.74rem;"></pre>
-        </div>
-
-        <div class="arch-card">
-          <div class="arch-card-top">
-            <h3>5. FinOps &amp; cost controls</h3>
-            <span class="status-badge status-approved"><span class="status-dot"></span>{{ arch.db_engine }}</span>
-          </div>
-          <ul class="arch-meta-list">
-            <li><span>Azure SQL Free Offer</span><strong>$0 within the monthly allowance</strong></li>
-            <li><span>Azure SQL Basic 5 DTU</span><strong>~$1.65 / 10 days</strong></li>
-            <li><span>Linux App Service B1</span><strong>~$4.30 / 10 days</strong></li>
-            <li><span>Estimated 10-day total</span><strong>Free Offer ~$4.30 · Basic ~$5.95</strong></li>
-            <li><span>Local development</span><strong>SQLite (portal.db) · $0 database fee</strong></li>
-          </ul>
-          <p>
-            To preserve the $200 Azure trial credit, choose automatic pause at the Free Offer limit
-            or use Basic 5 DTU for predictable pricing. Estimates vary by region
-            and exclude additional services.
-          </p>
-          {% if arch.db_engine == 'sqlite' %}
-            <p>SQLite database size · {{ arch.db_size_kb }} KB</p>
-          {% endif %}
-        </div>
-
-        <div class="arch-card">
-          <div class="arch-card-top">
-            <h3>6. Teams notifications and runtime</h3>
-            {% if arch.webhook_configured %}
-              <span class="status-badge status-approved"><span class="status-dot"></span>Webhook configured</span>
-            {% else %}
-              <span class="status-badge status-pending"><span class="status-dot"></span>Log only</span>
-            {% endif %}
-          </div>
-          <p>
-            Send notifications directly through Python <code class="mono">urllib.request</code>
-            to a configured Microsoft Teams Workflows or webhook endpoint.
-          </p>
-          <ul class="arch-meta-list">
-            <li><span>Runtime</span><strong>Python {{ arch.python_version }} · Gunicorn</strong></li>
-            <li><span>App Service</span><strong>{{ arch.azure_site_name }}</strong></li>
-            <li><span>App Service tier</span><strong>{{ arch.azure_sku }}</strong></li>
-          </ul>
-        </div>
+          <p>{{ tr("Adaptive Card v1.4 messages are recorded in the event log and sent when a webhook is configured.") }}</p>
+          <h3>{{ tr("Access provisioning") }}</h3>
+          <p>{{ tr("Approvals record a decision. Role assignment and PIM activation are managed separately.") }}</p>
+        </article>
+        <article class="arch-card">
+          <div class="arch-card-top"><h3>{{ tr("FinOps and cost controls") }}</h3></div>
+          <dl class="arch-meta-list">
+            <div><dt>{{ tr("Azure SQL Free Offer") }}</dt><dd>{{ tr("$0 within the monthly allowance") }}</dd></div>
+            <div><dt>Azure SQL Basic 5 DTU</dt><dd>{{ tr("~$1.65 / 10 days") }}</dd></div>
+            <div><dt>Linux App Service B1</dt><dd>{{ tr("~$4.30 / 10 days") }}</dd></div>
+            <div><dt>{{ tr("Estimated 10-day total") }}</dt><dd>{{ tr("Free Offer ~$4.30 · Basic ~$5.95") }}</dd></div>
+          </dl>
+          <p>{{ tr("Estimates vary by region. To avoid overage charges on the Free Offer, choose automatic pause at the monthly limit.") }}</p>
+        </article>
+        <article class="arch-card">
+          <div class="arch-card-top"><h3>{{ tr("Configuration") }}</h3></div>
+          <dl class="arch-meta-list">
+            <div><dt>{{ tr("Key Vault reference") }}</dt><dd>{{ tr("Configured" if arch.key_vault_configured else "Not configured") }}</dd></div>
+            <div><dt>{{ tr("Application Insights") }}</dt><dd>{{ tr("Configured" if arch.app_insights_configured else "Not configured") }}</dd></div>
+            <div><dt>{{ tr("Health endpoint") }}</dt><dd><code>GET /health</code></dd></div>
+          </dl>
+        </article>
       </section>
-
       <script>
         async function runLiveHealthCheck() {
-          const box = document.getElementById("live-health-output");
-          box.style.display = "block";
-          box.textContent = "Checking...";
+          const output = document.getElementById("live-health-output");
+          output.hidden = false;
+          output.textContent = {{ tr("Checking...")|tojson }};
           try {
-            const resp = await fetch("/health", { headers: { "Accept": "application/json" } });
-            const data = await resp.json();
-            box.textContent = JSON.stringify(data, null, 2);
-          } catch (err) {
-            box.textContent = "Health check failed: " + err;
+            const response = await fetch({{ url_for("health")|tojson }}, { headers: { Accept: "application/json" } });
+            output.textContent = JSON.stringify(await response.json(), null, 2);
+          } catch (error) {
+            output.textContent = {{ tr("Health check failed: ")|tojson }} + error.message;
           }
         }
       </script>
@@ -3290,21 +2572,21 @@ PORTAL_HTML = r"""<!DOCTYPE html>
   <dialog class="decision-dialog" id="approve-modal" aria-labelledby="approve-modal-title">
     <div class="modal-card">
       <div class="modal-header">
-        <h3 id="approve-modal-title">Approve request</h3>
-        <button type="button" class="modal-close" onclick="closeModals()" aria-label="Close">×</button>
+        <h3 id="approve-modal-title">{{ tr("Approve request") }}</h3>
+        <button type="button" class="modal-close" onclick="closeModals()" aria-label="{{ tr('Close') }}">×</button>
       </div>
       <form id="approve-form" method="POST" action="">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
         <div class="modal-body">
           <p id="approve-summary" style="margin-top:0; font-size:0.86rem; color:var(--text-secondary);"></p>
           <div class="form-group" style="margin-bottom:0;">
-            <label for="decision_note">Decision note (optional)</label>
-            <textarea id="decision_note" name="decision_note" maxlength="500" placeholder="e.g. Approved temporary access through PIM."></textarea>
+            <label for="decision_note">{{ tr("Decision note (optional)") }}</label>
+            <textarea id="decision_note" name="decision_note" maxlength="500" placeholder="{{ tr('e.g. Approved temporary access through PIM.') }}"></textarea>
           </div>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" onclick="closeModals()">Cancel</button>
-          <button type="submit" class="btn btn-approve" style="padding:8px 16px; font-size:0.85rem;">Confirm approval</button>
+          <button type="button" class="btn btn-secondary" onclick="closeModals()">{{ tr("Cancel") }}</button>
+          <button type="submit" class="btn btn-approve" style="padding:8px 16px; font-size:0.85rem;">{{ tr("Confirm approval") }}</button>
         </div>
       </form>
     </div>
@@ -3314,26 +2596,26 @@ PORTAL_HTML = r"""<!DOCTYPE html>
   <dialog class="decision-dialog" id="reject-modal" aria-labelledby="reject-modal-title">
     <div class="modal-card">
       <div class="modal-header">
-        <h3 id="reject-modal-title">Reject request</h3>
-        <button type="button" class="modal-close" onclick="closeModals()" aria-label="Close">×</button>
+        <h3 id="reject-modal-title">{{ tr("Reject request") }}</h3>
+        <button type="button" class="modal-close" onclick="closeModals()" aria-label="{{ tr('Close') }}">×</button>
       </div>
       <form id="reject-form" method="POST" action="">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
         <div class="modal-body">
           <p id="reject-summary" style="margin-top:0; font-size:0.86rem; color:var(--text-secondary);"></p>
           <div class="chip-row">
-            <button type="button" class="reason-chip" onclick="setRejectReason('Request a less privileged role or a shorter JIT activation.')">Least privilege</button>
-            <button type="button" class="reason-chip" onclick="setRejectReason('Add a clear business justification, resource scope, and ticket reference.')">Insufficient justification</button>
-            <button type="button" class="reason-chip" onclick="setRejectReason('Manager approval is required for production access.')">Manager approval required</button>
+            <button type="button" class="reason-chip" data-reason='{{ tr("Request a less privileged role or a shorter JIT activation.") }}' onclick="setRejectReason(this.dataset.reason)">{{ tr("Least privilege") }}</button>
+            <button type="button" class="reason-chip" data-reason='{{ tr("Add a clear business justification, resource scope, and ticket reference.") }}' onclick="setRejectReason(this.dataset.reason)">{{ tr("Insufficient justification") }}</button>
+            <button type="button" class="reason-chip" data-reason='{{ tr("Manager approval is required for production access.") }}' onclick="setRejectReason(this.dataset.reason)">{{ tr("Manager approval required") }}</button>
           </div>
           <div class="form-group" style="margin-bottom:0;">
-            <label for="rejection_reason">Rejection reason (required)</label>
-            <textarea id="rejection_reason" name="rejection_reason" maxlength="600" placeholder="Explain why this request was rejected." required></textarea>
+            <label for="rejection_reason">{{ tr("Rejection reason (required)") }}</label>
+            <textarea id="rejection_reason" name="rejection_reason" maxlength="600" placeholder="{{ tr('Explain why this request was rejected.') }}" required></textarea>
           </div>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" onclick="closeModals()">Cancel</button>
-          <button type="submit" class="btn btn-reject" style="padding:8px 16px; font-size:0.85rem;">Confirm rejection</button>
+          <button type="button" class="btn btn-secondary" onclick="closeModals()">{{ tr("Cancel") }}</button>
+          <button type="submit" class="btn btn-reject" style="padding:8px 16px; font-size:0.85rem;">{{ tr("Confirm rejection") }}</button>
         </div>
       </form>
     </div>
@@ -3344,7 +2626,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     <div class="footer-inner">
       <div class="footer-right">
         <span class="version-tag">{{ footer_label }}</span>
-        <a href="/.auth/logout?post_logout_redirect_uri=/" class="btn-logout">Sign out</a>
+        <a href="/.auth/logout?post_logout_redirect_uri=/" class="btn-logout">{{ tr("Sign out") }}</a>
       </div>
     </div>
   </footer>
@@ -3357,7 +2639,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       const resource = btn.dataset.resource;
       document.getElementById("approve-form").action = "/requests/" + reqId + "/approve";
       document.getElementById("approve-summary").textContent =
-        reqCode + " (" + requester + " → " + resource + ") will be approved.";
+        {{ tr("{code} will be approved.")|tojson }}.replace("{code}", reqCode) + " (" + requester + " → " + resource + ")";
       document.getElementById("decision_note").value = "";
       document.getElementById("approve-modal").showModal();
     }
@@ -3369,7 +2651,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       const resource = btn.dataset.resource;
       document.getElementById("reject-form").action = "/requests/" + reqId + "/reject";
       document.getElementById("reject-summary").textContent =
-        reqCode + " (" + requester + " → " + resource + ") requires a rejection reason.";
+        {{ tr("Enter a reason to reject {code}.")|tojson }}.replace("{code}", reqCode) + " (" + requester + " → " + resource + ")";
       document.getElementById("rejection_reason").value = "";
       document.getElementById("reject-modal").showModal();
     }

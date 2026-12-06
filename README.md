@@ -8,6 +8,8 @@ A Flask application for submitting, reviewing, and auditing cloud access request
 
 ## Features
 
+- **Language and appearance** — Switch between English and Turkish and between light and dark themes from the header. Preferences are stored in the portal session. Audit exports and historical message payloads retain their original format.
+
 - **Request workspace** — Submit access requests, search by resource or requester, and track decisions.
 - **Approval queue** — Approvers can approve or reject requests, add decision notes, and export all requests as CSV or JSON.
 - **Azure RBAC and PIM guidance** — Review role scope and estimated expiration. Time-limited requests use the approval date when available and otherwise use the submission date. Provisioning is handled separately.
