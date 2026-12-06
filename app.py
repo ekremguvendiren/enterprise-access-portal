@@ -2623,14 +2623,14 @@ PORTAL_HTML = r"""<!DOCTYPE html>
   <!-- Navigation -->
   <nav class="tabbar-wrap" aria-label="Portal navigation">
     <div class="tabbar">
-      <a href="{{ url_for('index', tab='requests') }}" class="tab-link {% if active_tab == 'requests' %}active{% endif %}">
+      <a href="{{ url_for('index', tab='requests') }}" class="tab-link {% if active_tab == 'requests' %}active{% endif %}" {% if active_tab == 'requests' %}aria-current="page"{% endif %}>
         Requests
       </a>
       {% if user.is_approver %}
-        <a href="{{ url_for('index', tab='teams') }}" class="tab-link {% if active_tab == 'teams' %}active{% endif %}">
+        <a href="{{ url_for('index', tab='teams') }}" class="tab-link {% if active_tab == 'teams' %}active{% endif %}" {% if active_tab == 'teams' %}aria-current="page"{% endif %}>
           Teams activity
         </a>
-        <a href="{{ url_for('index', tab='architecture') }}" class="tab-link {% if active_tab == 'architecture' %}active{% endif %}">
+        <a href="{{ url_for('index', tab='architecture') }}" class="tab-link {% if active_tab == 'architecture' %}active{% endif %}" {% if active_tab == 'architecture' %}aria-current="page"{% endif %}>
           Architecture
         </a>
       {% endif %}
@@ -3192,7 +3192,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
             {% if arch.key_vault_configured or arch.custom_secret_configured %}
               <span class="status-badge status-approved"><span class="status-dot"></span>Configured</span>
             {% else %}
-              <span class="status-badge status-pending"><span class="status-dot"></span>Log only</span>
+              <span class="status-badge status-pending"><span class="status-dot"></span>Pending setup</span>
             {% endif %}
           </div>
           <p>
@@ -3258,7 +3258,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
             {% endif %}
           </div>
           <p>
-            Send notifications directly through Python <code class="mono">urllib.request</code> ile
+            Send notifications directly through Python <code class="mono">urllib.request</code>
             to a configured Microsoft Teams Workflows or webhook endpoint.
           </p>
           <ul class="arch-meta-list">

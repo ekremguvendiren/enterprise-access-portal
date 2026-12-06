@@ -1,5 +1,7 @@
 # Enterprise Access Portal
 
+[![Azure deployment](https://github.com/ekremguvendiren/enterprise-access-portal/actions/workflows/deploy-azure.yml/badge.svg)](https://github.com/ekremguvendiren/enterprise-access-portal/actions/workflows/deploy-azure.yml)
+
 A Flask application for submitting, reviewing, and auditing cloud access requests. The portal runs on Linux Azure App Service with Microsoft Entra ID and supports Azure SQL Database and SQLite.
 
 [Open the portal](https://access-request-portal-demo-eybjethwdkf3ena0.swedencentral-01.azurewebsites.net/.auth/login/aad?post_login_redirect_uri=/) · [Deployment workflow](../../actions/workflows/deploy-azure.yml)
