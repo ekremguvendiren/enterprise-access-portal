@@ -19,16 +19,19 @@ jobs:
       AZURE_WEBAPP_NAME: access-request-portal-demo
       AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
       - name: Verify and package the application
         run: |
           python -m pip install -r requirements.txt
+          python -m unittest discover -s tests -v
           PORTAL_DB_PATH="$RUNNER_TEMP/portal-smoke.db" python -c 'from app import app; assert app.test_client().get("/health").status_code == 200'
           zip "$RUNNER_TEMP/portal.zip" app.py requirements.txt
-      - uses: azure/login@v2
+      - uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -37,12 +40,12 @@ jobs:
         run: |
           az webapp config set --resource-group "$AZURE_RESOURCE_GROUP" --name "$AZURE_WEBAPP_NAME" \
             --linux-fx-version 'PYTHON|3.11' \
-            --startup-file 'gunicorn --bind 0.0.0.0:8000 --workers 2 --timeout 60 app:app' \
+            --startup-file 'gunicorn --bind 0.0.0.0:8000 --workers 2 --timeout 120 app:app' \
             --output none
           az webapp config appsettings set --resource-group "$AZURE_RESOURCE_GROUP" --name "$AZURE_WEBAPP_NAME" \
             --settings SCM_DO_BUILD_DURING_DEPLOYMENT=true --output none
       - name: Deploy the application
-        uses: azure/webapps-deploy@v3
+        uses: azure/webapps-deploy@02a81bead70021f5284939794bcec79c271ab383 # v3
         with:
           app-name: ${{ env.AZURE_WEBAPP_NAME }}
           package: ${{ runner.temp }}/portal.zip

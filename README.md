@@ -34,7 +34,7 @@ Open [http://localhost:8000](http://localhost:8000). Local SQLite creates `porta
 
 ## Azure deployment
 
-The GitHub Actions workflow deploys pushes to `main` to the Linux App Service `access-request-portal-demo`. It installs the dependencies, checks that the portal starts with SQLite, signs in through Azure OIDC, and deploys the application package.
+The GitHub Actions workflow deploys pushes to `main` to the Linux App Service `access-request-portal-demo`. It installs the dependencies, runs role isolation and application smoke tests, signs in through Azure OIDC, and deploys the application package.
 
 1. Enable Microsoft Entra ID authentication on the App Service and require authentication for portal routes.
 2. Grant the GitHub deployment identity **Website Contributor** on the target App Service and federate it with this repository's `main` branch. Use the subject emitted by GitHub Actions for that repository and branch.
@@ -43,6 +43,10 @@ The GitHub Actions workflow deploys pushes to `main` to the Linux App Service `a
 
 | Setting | Purpose |
 | --- | --- |
+| `PORTAL_AUTH_MODE` | Set to `entra` after granting the required Entra app roles. The portal then requires a recognized role from the authenticated Easy Auth principal. |
+| `AZURE_SQL_AUTH` | Set to `managed-identity` with `AZURE_SQL_SERVER` and `AZURE_SQL_DATABASE` to use the App Service system-assigned identity. |
+| `PORTAL_SMTP_USER`, `PORTAL_SMTP_PASSWORD`, `PORTAL_EMAIL_TO` | Optional personal email delivery via Gmail SMTP with required TLS and a sender app password. Add the values in App Service settings. The message contains only a request ID, event status, and portal link. |
+| `APPLICATIONINSIGHTS_CONNECTION_STRING` | Optional Azure Monitor custom metrics. Metrics contain endpoint and status class, without identities, request bodies, or database credentials. |
 | `APPROVER_EMAILS` | Comma- or semicolon-separated Entra account names allowed to review and export requests. |
 | `AZURE_SQL_SERVER`, `AZURE_SQL_DATABASE`, `AZURE_SQL_USER`, `AZURE_SQL_PASSWORD` | Set all four to select Azure SQL. The app uses `pymssql` with required TLS encryption and initializes its tables on first connection. |
 | `PORTAL_DB_PATH` | SQLite file location. Used when the Azure SQL settings are incomplete. |
@@ -58,3 +62,11 @@ Azure SQL outages return a database error from `/health` with HTTP 503. SQLite r
 | `app.py` | Flask routes, database adapters, request workspace, and Teams integration. |
 | `requirements.txt` | Runtime dependencies. |
 | `.github/workflows/deploy-azure.yml` | Smoke check and Azure App Service deployment. |
+
+## Governance and security
+
+The portal supports Entra app roles for **Requester**, **Approver**, and **Auditor**. Approvers cannot decide their own requests. Auditors can read and export records and cannot make decisions, replay notifications, or submit requests unless also assigned a role that allows it. The request timeline shows recorded decisions and delivery outcomes. Role provisioning and PIM activation are separate Azure operations.
+
+Store notification and database secrets in Azure App Service or Key Vault. The GitHub workflow uses a repository-and-branch-scoped Azure OIDC identity. Keep local databases, environment files, and publish profiles out of Git. [Report security issues privately](SECURITY.md).
+
+Microsoft Teams Workflows requires a compatible organizational account. Personal Teams chat delivery is unavailable through this connector. Gmail SMTP is an independent optional channel.

@@ -8,19 +8,22 @@ from __future__ import annotations
 
 import base64
 import csv
+import http.client
 import io
 import json
 import logging
 import os
 import re
 import secrets
+import smtplib
+import ssl
 import sqlite3
 import sys
 import time
-import urllib.error
+from statistics import median
 import urllib.parse
-import urllib.request
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from functools import wraps
 from threading import Lock
 from typing import Any
@@ -55,7 +58,10 @@ AZURE_SQL_SETTINGS = {
     option: os.environ.get(f"AZURE_SQL_{option.upper()}", "")
     for option in ("server", "database", "user", "password")
 }
-DB_ENGINE = "azure-sql" if all(value.strip() for value in AZURE_SQL_SETTINGS.values()) else "sqlite"
+SQL_MANAGED_IDENTITY = os.environ.get("AZURE_SQL_AUTH", "").lower() == "managed-identity"
+DB_ENGINE = "azure-sql" if SQL_MANAGED_IDENTITY or all(
+    value.strip() for value in AZURE_SQL_SETTINGS.values()
+) else "sqlite"
 APP_START_TIME = time.monotonic()
 
 logging.basicConfig(
@@ -155,6 +161,7 @@ def _event_view(row) -> dict[str, Any]:
     title, separator, suffix = event["webhook_status"].partition(" (")
     event["webhook_status"] = LEGACY_WEBHOOK_STATUS.get(title, title) + separator + suffix
     event["webhook_label"] = _webhook_label(event["webhook_status"])
+    event["email_label"] = tr(event.get("email_status") or "Not configured")
     event["webhook_display_detail"] = tr(event["webhook_detail"])
     return event
 
@@ -164,6 +171,34 @@ if hasattr(app, "json") and hasattr(app.json, "ensure_ascii"):
     app.json.ensure_ascii = False
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+app.config["MAX_FORM_MEMORY_SIZE"] = 32 * 1024
+
+
+@app.before_request
+def initialize_response_security():
+    g.csp_nonce = secrets.token_urlsafe(24)
+    g.http_started = time.perf_counter()
+
+
+@app.after_request
+def secure_response(response):
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if response.mimetype == "text/html" and hasattr(g, "csp_nonce"):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; "
+            f"script-src 'nonce-{g.csp_nonce}'; style-src 'unsafe-inline'; "
+            "img-src 'self'; connect-src 'self'; form-action 'self'; "
+            "base-uri 'none'; frame-ancestors 'none'"
+        )
+    _record_http_metric(response.status_code)
+    return response
+
+
 if os.environ.get("WEBSITE_SITE_NAME"):
     app.config["SESSION_COOKIE_SECURE"] = True
 
@@ -174,6 +209,22 @@ TURKISH_TEXT = {
     "Cloud access management": "Bulut erişim yönetimi",
     "Skip to content": "İçeriğe geç",
     "Approver": "Onay yetkilisi",
+    "Auditor": "Denetçi",
+    "A portal application role is required.": "Portal uygulama rolü gerekli.",
+    "This action requires the approver or auditor role.": "Bu işlem için onay yetkilisi veya denetçi rolü gerekir.",
+    "This role cannot submit access requests.": "Bu rol erişim talebi oluşturamaz.",
+    "You cannot decide your own request.": "Kendi talebiniz hakkında karar veremezsiniz.",
+    "Governance overview": "Yönetişim özeti",
+    "Elevated or permanent requests awaiting review": "İnceleme bekleyen yüksek yetkili veya kalıcı talepler",
+    "Estimated expirations in the next seven days": "Önümüzdeki yedi gün içinde tahmini bitişler",
+    "Median decision time (minutes)": "Medyan karar süresi (dakika)",
+    "Audit timeline": "Denetim zaman çizelgesi",
+    "Database authentication": "Veritabanı kimlik doğrulaması",
+    "Managed identity": "Yönetilen kimlik",
+    "SQL authentication": "SQL kimlik doğrulaması",
+    "Local database file": "Yerel veritabanı dosyası",
+    "Pending delivery": "Teslimat bekleniyor",
+    "Email": "E-posta",
     "Requester": "Talep sahibi",
     "Portal navigation": "Portal menüsü",
     "Requests": "Talepler",
@@ -362,6 +413,41 @@ def _webhook_label(status: str) -> str:
     return tr(prefix) + separator + suffix
 
 
+# Export low-cardinality metrics without request bodies, identities, or URLs.
+_metrics_lock = Lock()
+_http_metrics = None
+
+
+def _record_http_metric(status_code: int):
+    connection_string = os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING")
+    if not connection_string or not hasattr(g, "http_started"):
+        return
+    global _http_metrics
+    try:
+        if _http_metrics is None:
+            with _metrics_lock:
+                if _http_metrics is None:
+                    from azure.monitor.opentelemetry.exporter import AzureMonitorMetricExporter
+                    from opentelemetry.sdk.metrics import MeterProvider
+                    from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+
+                    exporter = AzureMonitorMetricExporter(
+                        connection_string=connection_string, disable_offline_storage=True,
+                    )
+                    meter = MeterProvider(metric_readers=[
+                        PeriodicExportingMetricReader(exporter, export_interval_millis=60000)
+                    ]).get_meter("enterprise-access-portal")
+                    _http_metrics = (
+                        meter.create_counter("portal.http.requests"),
+                        meter.create_histogram("portal.http.duration", unit="ms"),
+                    )
+        attributes = {"endpoint": request.endpoint or "unknown", "status_class": f"{status_code // 100}xx"}
+        _http_metrics[0].add(1, attributes)
+        _http_metrics[1].record((time.perf_counter() - g.http_started) * 1000, attributes)
+    except Exception:
+        logger.warning("Azure Monitor metrics could not be recorded.")
+
+
 # ---------------------------------------------------------------------------
 # Database connections and schema initialization
 # ---------------------------------------------------------------------------
@@ -381,8 +467,49 @@ def _open_sqlite_connection() -> sqlite3.Connection:
     return conn
 
 
+class MssqlRows:
+    def __init__(self, cursor):
+        self.cursor = cursor
+
+    @property
+    def rowcount(self):
+        return self.cursor.rowcount
+
+    def fetchone(self):
+        row = self.cursor.fetchone()
+        return self._as_dict(row) if row is not None else None
+
+    def fetchall(self):
+        return [self._as_dict(row) for row in self.cursor.fetchall()]
+
+    def _as_dict(self, row):
+        return dict(zip((column[0] for column in self.cursor.description), row))
+
+    def nextset(self):
+        return self.cursor.nextset()
+
+    def close(self):
+        self.cursor.close()
+
+
 class AzureSqlConnection:
     def __init__(self):
+        if SQL_MANAGED_IDENTITY:
+            import mssql_python
+
+            server = AZURE_SQL_SETTINGS["server"]
+            database = AZURE_SQL_SETTINGS["database"]
+            if not re.fullmatch(r"[a-zA-Z0-9-]+\.database\.windows\.net", server):
+                raise ValueError("Managed identity requires the Azure SQL server hostname.")
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", database):
+                raise ValueError("Invalid Azure SQL database name.")
+            self.connection = mssql_python.connect(
+                f"Server=tcp:{server},1433;Database={database};Authentication=ActiveDirectoryMSI;"
+                "Encrypt=Yes;TrustServerCertificate=No;",
+                timeout=60,
+            )
+            return
+
         import pymssql
 
         self.connection = pymssql.connect(
@@ -398,6 +525,12 @@ class AzureSqlConnection:
     def execute(self, sql: str, params: tuple = ()):
         cursor = self.connection.cursor()
         try:
+            if SQL_MANAGED_IDENTITY:
+                if params:
+                    cursor.execute(sql, params)
+                else:
+                    cursor.execute(sql)
+                return MssqlRows(cursor)
             cursor.execute(sql.replace("?", "%s"), params)
         except Exception:
             cursor.close()
@@ -590,42 +723,61 @@ def dispatch_teams_webhook(payload: dict[str, Any]) -> tuple[str, str]:
         )
 
     parsed = urllib.parse.urlparse(webhook_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         return (
             "Configuration error",
-            "NOTIFY_WEBHOOK_URL must be a valid HTTP or HTTPS URL.",
+            "NOTIFY_WEBHOOK_URL must be a valid HTTPS URL.",
         )
 
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        webhook_url,
-        data=encoded,
-        headers={
+    connection = None
+    try:
+        connection = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=5)
+        destination = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+        connection.request("POST", destination, body=encoded, headers={
             "Content-Type": "application/json; charset=utf-8",
             "User-Agent": f"EnterpriseAccessPortal/{APP_VERSION}",
-        },
-        method="POST",
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            status_code = getattr(resp, "status", 200)
+        })
+        status_code = connection.getresponse().status
+        if 200 <= status_code < 300:
             return (
                 f"Delivered (HTTP {status_code})",
                 f"Delivered to the Teams webhook (HTTP {status_code}).",
             )
-    except urllib.error.HTTPError as exc:
-        logger.warning("Webhook HTTPError: %s", exc.code)
-        return (
-            f"Error (HTTP {exc.code})",
-            f"The webhook returned HTTP {exc.code}.",
+        return f"Error (HTTP {status_code})", f"The webhook returned HTTP {status_code}."
+    except (http.client.HTTPException, OSError, ValueError):
+        logger.warning("Teams webhook delivery failed.")
+        return "Connection error", "The Teams webhook could not be reached."
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def dispatch_email_notification(request_code: str, event_type: str) -> str:
+    smtp_user = os.environ.get("PORTAL_SMTP_USER")
+    smtp_password = os.environ.get("PORTAL_SMTP_PASSWORD")
+    recipient = os.environ.get("PORTAL_EMAIL_TO")
+    if not all((smtp_user, smtp_password, recipient)):
+        return "Not configured"
+
+    event = EVENT_LABELS.get(event_type, "Updated")
+    try:
+        message = EmailMessage()
+        message["Subject"] = f"Access portal · {request_code} · {event}"
+        message["From"] = smtp_user
+        message["To"] = recipient
+        message.set_content(
+            f"Access request {request_code}: {event}.\n"
+            f"Open the portal to review the request: {_portal_base_url()}\n"
         )
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        logger.warning("Webhook delivery error: %s", exc)
-        return (
-            "Connection error",
-            f"The webhook could not be reached: {exc}",
-        )
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=5) as smtp:
+            smtp.starttls(context=ssl.create_default_context())
+            smtp.login(smtp_user, smtp_password)
+            refused = smtp.send_message(message)
+        return "Error" if refused else "Delivered"
+    except (smtplib.SMTPException, OSError, ValueError):
+        logger.warning("Request email delivery failed.")
+        return "Error"
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
@@ -700,6 +852,8 @@ def init_db_and_secret() -> str:
                 )
                 """
             )
+
+            _ensure_column(conn, "event_logs", "email_status", "TEXT")
 
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_access_requests_status ON access_requests(status)"
@@ -889,6 +1043,7 @@ def _init_azure_schema() -> str:
         # Serialize schema initialization and session secret creation across workers.
         schema = db.execute("""
             SET XACT_ABORT ON;
+            IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
             DECLARE @result int;
             EXEC @result = sys.sp_getapplock
                 @Resource = N'enterprise_access_portal_schema_v1',
@@ -943,6 +1098,8 @@ def _init_azure_schema() -> str:
                     adaptive_card_json nvarchar(max) NOT NULL,
                     created_at nvarchar(32) NOT NULL
                 );
+            IF COL_LENGTH(N'dbo.event_logs', 'email_status') IS NULL
+                ALTER TABLE dbo.event_logs ADD email_status nvarchar(40) NULL;
         """)
         try:
             while schema.nextset():
@@ -1013,13 +1170,18 @@ def _decode_easy_auth_principal(header_val: str) -> dict[str, Any]:
         raw_bytes = base64.b64decode(padded)
         data = json.loads(raw_bytes.decode("utf-8"))
         claims_map: dict[str, str] = {}
+        roles = set()
         for claim in data.get("claims", []):
             typ = claim.get("typ", "")
             val = claim.get("val", "")
+            if typ in {"roles", "role", "http://schemas.microsoft.com/ws/2008/06/identity/claims/role"}:
+                if isinstance(val, str):
+                    roles.add(val)
             if typ and val and typ not in claims_map:
                 claims_map[typ] = val
         return {
             "auth_typ": data.get("auth_typ", "aad"),
+            "roles": roles,
             "display_name": claims_map.get("name")
             or claims_map.get("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name")
             or "",
@@ -1039,11 +1201,14 @@ def get_current_user() -> dict[str, Any]:
     Read the authenticated identity from X-MS-CLIENT-PRINCIPAL-NAME.
     Local development can use DEV_USER_EMAIL or a demo identity.
     """
-    principal_name = request.headers.get("X-MS-CLIENT-PRINCIPAL-NAME", "").strip()
+    hosted = bool(os.environ.get("WEBSITE_SITE_NAME"))
+    trust_headers = hosted or app.testing
+    principal_name = request.headers.get("X-MS-CLIENT-PRINCIPAL-NAME", "").strip() if trust_headers else ""
     principal_header = request.headers.get("X-MS-CLIENT-PRINCIPAL", "").strip()
     principal_idp = request.headers.get("X-MS-CLIENT-PRINCIPAL-IDP", "").strip()
-    claims_info = _decode_easy_auth_principal(principal_header)
-
+    claims_info = _decode_easy_auth_principal(principal_header) if trust_headers else {}
+    if hosted and not principal_name:
+        abort(401)
     if principal_name:
         email = principal_name
         auth_source = "Microsoft Entra ID (Easy Auth)"
@@ -1055,13 +1220,21 @@ def get_current_user() -> dict[str, Any]:
         easy_auth_active = False
 
     approvers = _parse_approver_emails()
-    is_approver = email.lower() in approvers and (easy_auth_active or not os.environ.get("WEBSITE_SITE_NAME"))
+    roles = claims_info.get("roles", set())
+    entra_roles_required = os.environ.get("PORTAL_AUTH_MODE") == "entra"
+    if hosted and entra_roles_required and not roles.intersection({"Requester", "Approver", "Auditor"}):
+        abort(403, description=tr("A portal application role is required."))
+    is_approver = "Approver" in roles or (not entra_roles_required and email.lower() in approvers)
+    is_auditor = "Auditor" in roles
+    can_request = not is_auditor or "Requester" in roles or is_approver
 
     return {
         "email": email,
         "display_name": claims_info.get("display_name") or email.split("@")[0],
         "is_approver": is_approver,
-        "role_label": "Approver" if is_approver else "Requester",
+        "can_review": is_approver or is_auditor,
+        "can_request": can_request,
+        "role_label": "Approver" if is_approver else "Auditor" if is_auditor else "Requester",
         "auth_source": auth_source,
         "idp": principal_idp or claims_info.get("auth_typ") or ("aad" if easy_auth_active else "local"),
         "tenant_id": claims_info.get("tenant_id") or os.environ.get("GRAPH_TENANT_ID", ""),
@@ -1097,7 +1270,20 @@ def approver_required(fn):
     return wrapper
 
 
+def auditor_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not get_current_user()["can_review"]:
+            abort(403, description=tr("This action requires the approver or auditor role."))
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
 def _portal_base_url() -> str:
+    hostname = os.environ.get("WEBSITE_HOSTNAME", "")
+    if hostname and re.fullmatch(r"[a-zA-Z0-9.-]+", hostname):
+        return f"https://{hostname}"
     return request.url_root.rstrip("/")
 
 
@@ -1113,7 +1299,6 @@ def _record_event_and_dispatch(
         actor_email=actor_email,
         portal_url=_portal_base_url(),
     )
-    webhook_status, webhook_detail = dispatch_teams_webhook(card_payload)
     db.execute(
         """
         INSERT INTO event_logs (
@@ -1126,12 +1311,21 @@ def _record_event_and_dispatch(
             req_row["request_code"],
             event_type,
             actor_email,
-            webhook_status,
-            webhook_detail,
+            "Pending delivery",
+            "The decision is committed before notification delivery.",
             json.dumps(card_payload, ensure_ascii=False, indent=2),
             _utc_now_iso(),
         ),
     )
+    db.commit()
+    webhook_status, webhook_detail = dispatch_teams_webhook(card_payload)
+    email_status = dispatch_email_notification(req_row["request_code"], event_type)
+    db.execute(
+        """UPDATE event_logs SET webhook_status = ?, webhook_detail = ?, email_status = ?
+           WHERE request_id = ? AND event_type = ? AND webhook_status = 'Pending delivery'""",
+        (webhook_status, webhook_detail, email_status, req_row["id"], event_type),
+    )
+    db.commit()
     return webhook_status, webhook_detail
 
 
@@ -1174,6 +1368,11 @@ def _collect_architecture_status(user: dict[str, Any]) -> dict[str, Any]:
         "azure_site_name": azure_site_name or "Local development",
         "azure_sku": azure_sku,
         "db_engine": DB_ENGINE,
+        "db_auth": (
+            "Managed identity" if SQL_MANAGED_IDENTITY
+            else "SQL authentication" if DB_ENGINE == "azure-sql"
+            else "Local database file"
+        ),
         "db_size_kb": db_size_kb,
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "uptime_sec": int(time.monotonic() - APP_START_TIME),
@@ -1296,6 +1495,34 @@ def _access_timing(row: dict[str, Any], *, localized: bool = False) -> dict[str,
     }
 
 
+def _management_overview(rows: list[dict[str, Any]]) -> dict[str, int | str]:
+    now = datetime.now(timezone.utc).date()
+    decision_minutes = []
+    expiring = 0
+    for row in rows:
+        if row["decision_at"]:
+            try:
+                decided = datetime.strptime(row["decision_at"], "%Y-%m-%d %H:%M:%S UTC")
+                created = datetime.strptime(row["created_at"], "%Y-%m-%d %H:%M:%S UTC")
+                if decided >= created:
+                    decision_minutes.append((decided - created).total_seconds() / 60)
+            except (ValueError, TypeError):
+                pass
+        if row["status"] == STATUS_APPROVED:
+            end = _access_timing(row)["estimated_end_utc"]
+            if end and now.isoformat() <= end[:10] <= (now + timedelta(days=7)).isoformat():
+                expiring += 1
+    return {
+        "high_risk": sum(
+            row["status"] == STATUS_PENDING
+            and (row["access_level"] in {"Owner", "Contributor"} or row["duration"] == "Permanent")
+            for row in rows
+        ),
+        "expiring": expiring,
+        "decision_minutes": round(median(decision_minutes)) if decision_minutes else "—",
+    }
+
+
 def _csv_cell(value: Any) -> Any:
     if isinstance(value, str) and (
         value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
@@ -1305,7 +1532,7 @@ def _csv_cell(value: Any) -> Any:
 
 
 @app.route("/audit/export/<export_format>", methods=["GET"])
-@approver_required
+@auditor_required
 def audit_export(export_format: str):
     if export_format not in {"csv", "json"}:
         abort(404)
@@ -1354,13 +1581,13 @@ def index():
     db = get_db()
 
     requested_tab = request.args.get("tab", "requests").strip()
-    allowed_tabs = {"requests", "teams", "architecture"} if user["is_approver"] else {"requests"}
+    allowed_tabs = {"requests", "teams", "architecture"} if user["can_review"] else {"requests"}
     active_tab = requested_tab if requested_tab in allowed_tabs else "requests"
 
     status_filter = _request_value("status", request.args.get("status", "All").strip())
     search_query = request.args.get("q", "").strip()
 
-    if user["is_approver"]:
+    if user["can_review"]:
         base_rows = db.execute(
             "SELECT * FROM access_requests ORDER BY id DESC"
         ).fetchall()
@@ -1412,11 +1639,27 @@ def index():
         ).fetchall()
         events = [_event_view(row) for row in event_rows]
 
-    arch_status = _collect_architecture_status(user) if user["is_approver"] else {}
+    arch_status = _collect_architecture_status(user) if user["can_review"] else {}
+    overview = _management_overview(all_requests) if user["can_review"] and active_tab == "requests" else {}
+    request_id = request.args.get("request_id", type=int)
+    timeline_request = next((row for row in all_requests if row["id"] == request_id), None)
+    timeline = []
+    if active_tab == "requests" and timeline_request is not None:
+        timeline = [_event_view(row) for row in db.execute(
+            "SELECT * FROM event_logs WHERE request_id = ? ORDER BY id",
+            (request_id,),
+        ).fetchall()]
+        if not user["can_review"]:
+            for event in timeline:
+                event.pop("webhook_display_detail", None)
 
     return render_template_string(
         PORTAL_HTML,
         tr=tr,
+        csp_nonce=g.csp_nonce,
+        overview=overview,
+        timeline=timeline,
+        timeline_request=timeline_request,
         locale=_locale(),
         theme="dark" if session.get("theme") == "dark" else "light",
         app_title=APP_TITLE,
@@ -1443,6 +1686,8 @@ def index():
 def create_request():
     verify_csrf_token()
     user = get_current_user()
+    if not user["can_request"]:
+        abort(403, description=tr("This role cannot submit access requests."))
     db = get_db()
 
     target_system = _request_value("target_system", request.form.get("target_system", "").strip())
@@ -1512,7 +1757,7 @@ def create_request():
     )
     db.commit()
 
-    logger.info("Access request created: %s by %s (webhook=%s)", req_code, user["email"], webhook_status)
+    logger.info("Access request created: %s (webhook=%s)", req_code, webhook_status)
     flash(
         tr("Request {code} submitted. Teams delivery: {status}.", code=req_code, status=_webhook_label(webhook_status)),
         "success",
@@ -1530,6 +1775,8 @@ def approve_request(req_id: int):
     row = db.execute("SELECT * FROM access_requests WHERE id = ?", (req_id,)).fetchone()
     if not row:
         abort(404, description=tr("Request not found."))
+    if row["requester_email"].casefold() == user["email"].casefold():
+        abort(403, description=tr("You cannot decide your own request."))
     current_status = _request_value("status", row["status"])
     if current_status != STATUS_PENDING:
         flash(tr("{code} is already {status}.", code=row["request_code"], status=tr(current_status).lower()), "error")
@@ -1562,7 +1809,7 @@ def approve_request(req_id: int):
     )
     db.commit()
 
-    logger.info("Access request approved: %s by %s", updated_row["request_code"], user["email"])
+    logger.info("Access request approved: %s", updated_row["request_code"])
     flash(
         tr("{code} approved. Teams delivery: {status}.", code=updated_row["request_code"], status=_webhook_label(webhook_status)),
         "success",
@@ -1580,6 +1827,8 @@ def reject_request(req_id: int):
     row = db.execute("SELECT * FROM access_requests WHERE id = ?", (req_id,)).fetchone()
     if not row:
         abort(404, description=tr("Request not found."))
+    if row["requester_email"].casefold() == user["email"].casefold():
+        abort(403, description=tr("You cannot decide your own request."))
     current_status = _request_value("status", row["status"])
     if current_status != STATUS_PENDING:
         flash(tr("{code} is already {status}.", code=row["request_code"], status=tr(current_status).lower()), "error")
@@ -1615,7 +1864,7 @@ def reject_request(req_id: int):
     )
     db.commit()
 
-    logger.info("Access request rejected: %s by %s", updated_row["request_code"], user["email"])
+    logger.info("Access request rejected: %s", updated_row["request_code"])
     flash(
         tr("{code} rejected. Teams delivery: {status}.", code=updated_row["request_code"], status=_webhook_label(webhook_status)),
         "success",
@@ -1867,6 +2116,9 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     .decision-box { margin-top: 6px; color: var(--text-secondary); font-size: 0.75rem; }
     .action-stack { display: flex; flex-wrap: wrap; gap: 5px; }
     .action-stack .btn { min-height: 29px; padding: 4px 7px; font-size: 0.74rem; }
+    .oversight { margin: 0 0 18px; }
+    .oversight-stats { padding: 0 20px; }
+    .timeline-list { margin: 0; padding: 14px 28px 14px 42px; display: grid; gap: 8px; }
     .empty-state { padding: 34px 18px; text-align: center; color: var(--text-secondary); }
     .teams-grid { display: grid; grid-template-columns: minmax(245px, 1fr) minmax(0, 1.65fr); gap: 18px; align-items: start; }
     .event-list { max-height: 560px; overflow: auto; }
@@ -1966,12 +2218,12 @@ PORTAL_HTML = r"""<!DOCTYPE html>
           <input type="hidden" name="status" value="{{ status_filter }}">
           <input type="hidden" name="q" value="{{ search_query }}">
           <label class="sr-only" for="locale">{{ tr("Language") }}</label>
-          <select id="locale" name="locale" onchange="this.form.requestSubmit()">
+          <select id="locale" name="locale" data-submit-preferences>
             <option value="en" lang="en" {% if locale == 'en' %}selected{% endif %}>English</option>
             <option value="tr" lang="tr" {% if locale == 'tr' %}selected{% endif %}>Türkçe</option>
           </select>
           <label class="sr-only" for="theme">{{ tr("Appearance") }}</label>
-          <select id="theme" name="theme" onchange="this.form.requestSubmit()">
+          <select id="theme" name="theme" data-submit-preferences>
             <option value="light" {% if theme == 'light' %}selected{% endif %}>{{ tr("Light") }}</option>
             <option value="dark" {% if theme == 'dark' %}selected{% endif %}>{{ tr("Dark") }}</option>
           </select>
@@ -1994,7 +2246,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="5" y="4" width="14" height="16" rx="2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
         {{ tr("Requests") }}
       </a>
-      {% if user.is_approver %}
+      {% if user.can_review %}
         <a href="{{ url_for('index', tab='teams') }}" class="tab-link {% if active_tab == 'teams' %}active{% endif %}" {% if active_tab == 'teams' %}aria-current="page"{% endif %}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M5 6h14v10h-7l-4 3v-3H5zM8 10h8M8 13h5"/></svg>
           {{ tr("Teams activity") }}
@@ -2022,13 +2274,15 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     {% if active_tab == 'requests' %}
       <section class="workspace-header" aria-labelledby="workspace-title">
         <div>
-          <h2 id="workspace-title">{{ tr('Access requests' if user.is_approver else 'My access requests') }}</h2>
-          <p>{{ tr('Review requests and manage decisions across your organization.' if user.is_approver
+          <h2 id="workspace-title">{{ tr('Access requests' if user.can_review else 'My access requests') }}</h2>
+          <p>{{ tr('Review requests and manage decisions across your organization.' if user.can_review
                  else 'Request access to cloud resources and track your approvals.') }}</p>
         </div>
+        {% if user.can_request %}
         <button class="btn workspace-action" type="button" id="new-request-button">
           <span aria-hidden="true">+</span> {{ tr("New request") }}
         </button>
+        {% endif %}
       </section>
 
       <!-- Request summary -->
@@ -2137,20 +2391,53 @@ PORTAL_HTML = r"""<!DOCTYPE html>
             </form>
         </div>
       </dialog>
-      <script>
+      <script nonce="{{ csp_nonce }}">
         const composer = document.getElementById("request-dialog");
-        document.getElementById("new-request-button").addEventListener("click", () => composer.showModal());
+        document.getElementById("new-request-button")?.addEventListener("click", () => composer.showModal());
         composer.querySelectorAll("[data-close-composer]").forEach((button) => {
           button.addEventListener("click", () => composer.close());
         });
-        {% if compose %}composer.showModal();{% endif %}
+        {% if compose and user.can_request %}composer.showModal();{% endif %}
       </script>
+
+      {% if overview %}
+        <section class="card oversight" aria-labelledby="oversight-title">
+          <div class="card-header"><h2 id="oversight-title" class="card-title">{{ tr("Governance overview") }}</h2></div>
+          <dl class="arch-meta-list oversight-stats">
+            <div><dt>{{ tr("Elevated or permanent requests awaiting review") }}</dt><dd>{{ overview.high_risk }}</dd></div>
+            <div><dt>{{ tr("Estimated expirations in the next seven days") }}</dt><dd>{{ overview.expiring }}</dd></div>
+            <div><dt>{{ tr("Median decision time (minutes)") }}</dt><dd>{{ overview.decision_minutes }}</dd></div>
+          </dl>
+        </section>
+      {% endif %}
+
+      {% if timeline_request %}
+        <section class="card oversight" id="request-timeline" aria-labelledby="timeline-title">
+          <div class="card-header">
+            <h2 id="timeline-title" class="card-title">{{ tr("Audit timeline") }} · {{ timeline_request.request_code }}</h2>
+            <a class="btn btn-secondary" href="{{ url_for('index', status=status_filter, q=search_query) }}">{{ tr("Close") }}</a>
+          </div>
+          {% if timeline %}
+            <ol class="timeline-list">
+              {% for event in timeline %}
+                <li>
+                  <strong>{{ event.event_label }}</strong> · {{ event.created_at }}
+                  {% if user.can_review %}<span class="sub-text">{{ event.actor_email }} · Teams: {{ event.webhook_label }} · {{ tr("Email") }}: {{ event.email_label }}</span>{% endif %}
+                </li>
+              {% endfor %}
+            </ol>
+          {% else %}
+            <p class="empty-state">{{ tr("No events have been recorded.") }}</p>
+          {% endif %}
+          <p class="oversight-stats">{{ tr("Approvals record a decision. Role assignment and PIM activation are managed separately.") }}</p>
+        </section>
+      {% endif %}
 
       <section class="workspace-grid" aria-labelledby="request-list-title">
         <div class="card">
           <div class="card-header request-list-header">
-            <h2 class="card-title" id="request-list-title">{{ tr('Request queue' if user.is_approver else 'Request history') }}</h2>
-            {% if user.is_approver %}
+            <h2 class="card-title" id="request-list-title">{{ tr('Request queue' if user.can_review else 'Request history') }}</h2>
+            {% if user.can_review %}
               <details class="export-menu">
                 <summary class="btn btn-secondary">{{ tr("Export audit data") }}</summary>
                 <div class="export-options" aria-label="{{ tr('Download all requests') }}">
@@ -2204,7 +2491,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                   {% for r in requests_list %}
                     <tr>
                       <td data-label="{{ tr('Request') }}">
-                        <span class="req-code">{{ r.request_code }}</span>
+                        <a class="req-code" href="{{ url_for('index', request_id=r.id, status=status_filter, q=search_query) }}#request-timeline">{{ r.request_code }}</a>
                         <span class="sub-text mono">{{ r.created_at }}</span>
                       </td>
                       <td data-label="{{ tr('Requester') }}">
@@ -2255,7 +2542,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                       </td>
                       {% if user.is_approver %}
                         <td data-actions data-label="{{ tr('Actions') }}">
-                          {% if r.status == 'Pending' %}
+                          {% if r.status == 'Pending' and r.requester_email|lower != user.email|lower %}
                             <div class="action-stack">
                               <button
                                 type="button"
@@ -2264,7 +2551,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                                 data-code="{{ r.request_code }}"
                                 data-requester="{{ r.requester_email }}"
                                 data-resource="{{ r.resource_detail }}"
-                                onclick="openApproveModal(this)"
+                                data-action="approve"
                               >{{ tr("Approve") }}</button>
                               <button
                                 type="button"
@@ -2273,7 +2560,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                                 data-code="{{ r.request_code }}"
                                 data-requester="{{ r.requester_email }}"
                                 data-resource="{{ r.resource_detail }}"
-                                onclick="openRejectModal(this)"
+                                data-action="reject"
                               >{{ tr("Reject") }}</button>
                             </div>
                           {% endif %}
@@ -2292,7 +2579,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         </div>
       </section>
 
-    {% elif active_tab == 'teams' and user.is_approver %}
+    {% elif active_tab == 'teams' and user.can_review %}
       <section class="workspace-header">
         <div><h2>{{ tr("Teams activity") }}</h2></div>
       </section>
@@ -2310,7 +2597,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                 <button type="button"
                   class="event-item {% if loop.first %}selected{% endif %}"
                   data-event-index="{{ loop.index0 }}"
-                  onclick="selectEvent({{ loop.index0 }})"
+                 
                 >
                   <div class="event-top">
                     <div>
@@ -2352,15 +2639,17 @@ PORTAL_HTML = r"""<!DOCTYPE html>
               <p class="card-subtitle" id="inspector-subtitle">{{ tr("Select an event to inspect its payload and delivery status.") }}</p>
             </div>
             <div style="display:flex; gap:8px; align-items:center;">
-              <button type="button" id="copy-json-btn" {% if not events %}disabled{% endif %} class="btn btn-secondary" onclick="copyAdaptiveJson()" style="padding:6px 12px; font-size:0.78rem;">
+              <button type="button" id="copy-json-btn" {% if not events %}disabled{% endif %} class="btn btn-secondary" data-action="copy" style="padding:6px 12px; font-size:0.78rem;">
                 {{ tr("Copy JSON") }}
               </button>
+              {% if user.is_approver %}
               <form id="replay-form" method="POST" action="" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <button type="submit" {% if not events %}disabled{% endif %} class="btn btn-secondary" style="padding:6px 12px; font-size:0.78rem;">
                   {{ tr("Replay webhook") }}
                 </button>
               </form>
+              {% endif %}
             </div>
           </div>
           <div class="card-body">
@@ -2387,7 +2676,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         </div>
       </section>
 
-      <script>
+      <script nonce="{{ csp_nonce }}">
         const PORTAL_EVENTS = {{ events|tojson }};
         const REPLAY_BASE = "/events/";
 
@@ -2407,7 +2696,8 @@ PORTAL_HTML = r"""<!DOCTYPE html>
           const banner = document.getElementById("webhook-status-banner");
           banner.textContent = {{ tr("Delivery status: ")|tojson }} + ev.webhook_label + " — " + ev.webhook_display_detail;
 
-          document.getElementById("replay-form").action = REPLAY_BASE + ev.id + "/replay";
+          const replay = document.getElementById("replay-form");
+          if (replay) replay.action = REPLAY_BASE + ev.id + "/replay";
 
           const viewer = document.getElementById("adaptive-json-viewer");
           viewer.textContent = ev.adaptive_card_json;
@@ -2496,7 +2786,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         }
       </script>
 
-    {% elif active_tab == 'architecture' and user.is_approver %}
+    {% elif active_tab == 'architecture' and user.can_review %}
       <section class="workspace-header">
         <div><h2>{{ tr("Azure architecture") }}</h2></div>
       </section>
@@ -2516,12 +2806,13 @@ PORTAL_HTML = r"""<!DOCTYPE html>
           <div class="arch-card-top"><h3>{{ tr("Database and runtime") }}</h3></div>
           <dl class="arch-meta-list">
             <div><dt>{{ tr("Database engine") }}</dt><dd>{{ arch.db_engine }}</dd></div>
+            <div><dt>{{ tr("Database authentication") }}</dt><dd>{{ tr(arch.db_auth) }}</dd></div>
             <div><dt>{{ tr("Hosting") }}</dt><dd>{{ arch.azure_site_name }}</dd></div>
             <div><dt>{{ tr("Runtime") }}</dt><dd>Python {{ arch.python_version }} · Gunicorn</dd></div>
             <div><dt>{{ tr("App Service tier") }}</dt><dd>{{ arch.azure_sku }}</dd></div>
             <div><dt>{{ tr("Uptime") }}</dt><dd>{{ arch.uptime_sec }} s</dd></div>
           </dl>
-          <button type="button" class="btn btn-secondary" onclick="runLiveHealthCheck()">{{ tr("Run health check") }}</button>
+          <button type="button" class="btn btn-secondary" data-action="health">{{ tr("Run health check") }}</button>
           <pre id="live-health-output" class="json-viewer" hidden aria-live="polite"></pre>
         </article>
         <article class="arch-card">
@@ -2552,7 +2843,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
           </dl>
         </article>
       </section>
-      <script>
+      <script nonce="{{ csp_nonce }}">
         async function runLiveHealthCheck() {
           const output = document.getElementById("live-health-output");
           output.hidden = false;
@@ -2573,7 +2864,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     <div class="modal-card">
       <div class="modal-header">
         <h3 id="approve-modal-title">{{ tr("Approve request") }}</h3>
-        <button type="button" class="modal-close" onclick="closeModals()" aria-label="{{ tr('Close') }}">×</button>
+        <button type="button" class="modal-close" data-action="close" aria-label="{{ tr('Close') }}">×</button>
       </div>
       <form id="approve-form" method="POST" action="">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
@@ -2585,7 +2876,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" onclick="closeModals()">{{ tr("Cancel") }}</button>
+          <button type="button" class="btn btn-secondary" data-action="close">{{ tr("Cancel") }}</button>
           <button type="submit" class="btn btn-approve" style="padding:8px 16px; font-size:0.85rem;">{{ tr("Confirm approval") }}</button>
         </div>
       </form>
@@ -2597,16 +2888,16 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     <div class="modal-card">
       <div class="modal-header">
         <h3 id="reject-modal-title">{{ tr("Reject request") }}</h3>
-        <button type="button" class="modal-close" onclick="closeModals()" aria-label="{{ tr('Close') }}">×</button>
+        <button type="button" class="modal-close" data-action="close" aria-label="{{ tr('Close') }}">×</button>
       </div>
       <form id="reject-form" method="POST" action="">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
         <div class="modal-body">
           <p id="reject-summary" style="margin-top:0; font-size:0.86rem; color:var(--text-secondary);"></p>
           <div class="chip-row">
-            <button type="button" class="reason-chip" data-reason='{{ tr("Request a less privileged role or a shorter JIT activation.") }}' onclick="setRejectReason(this.dataset.reason)">{{ tr("Least privilege") }}</button>
-            <button type="button" class="reason-chip" data-reason='{{ tr("Add a clear business justification, resource scope, and ticket reference.") }}' onclick="setRejectReason(this.dataset.reason)">{{ tr("Insufficient justification") }}</button>
-            <button type="button" class="reason-chip" data-reason='{{ tr("Manager approval is required for production access.") }}' onclick="setRejectReason(this.dataset.reason)">{{ tr("Manager approval required") }}</button>
+            <button type="button" class="reason-chip" data-reason='{{ tr("Request a less privileged role or a shorter JIT activation.") }}' data-action="reason">{{ tr("Least privilege") }}</button>
+            <button type="button" class="reason-chip" data-reason='{{ tr("Add a clear business justification, resource scope, and ticket reference.") }}' data-action="reason">{{ tr("Insufficient justification") }}</button>
+            <button type="button" class="reason-chip" data-reason='{{ tr("Manager approval is required for production access.") }}' data-action="reason">{{ tr("Manager approval required") }}</button>
           </div>
           <div class="form-group" style="margin-bottom:0;">
             <label for="rejection_reason">{{ tr("Rejection reason (required)") }}</label>
@@ -2614,7 +2905,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" onclick="closeModals()">{{ tr("Cancel") }}</button>
+          <button type="button" class="btn btn-secondary" data-action="close">{{ tr("Cancel") }}</button>
           <button type="submit" class="btn btn-reject" style="padding:8px 16px; font-size:0.85rem;">{{ tr("Confirm rejection") }}</button>
         </div>
       </form>
@@ -2631,7 +2922,27 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     </div>
   </footer>
 
-  <script>
+  <script nonce="{{ csp_nonce }}">
+    document.querySelectorAll("[data-submit-preferences]").forEach((select) => {
+      select.addEventListener("change", () => select.form.requestSubmit());
+    });
+
+    document.querySelectorAll("[data-event-index]").forEach((item) => {
+      item.addEventListener("click", () => selectEvent(Number(item.dataset.eventIndex)));
+    });
+
+    const actions = {
+      approve: openApproveModal,
+      reject: openRejectModal,
+      close: closeModals,
+      copy: () => copyAdaptiveJson(),
+      health: () => runLiveHealthCheck(),
+      reason: (button) => setRejectReason(button.dataset.reason)
+    };
+    document.querySelectorAll("[data-action]").forEach((button) => {
+      button.addEventListener("click", () => actions[button.dataset.action](button));
+    });
+
     function openApproveModal(btn) {
       const reqId = btn.dataset.id;
       const reqCode = btn.dataset.code;
@@ -2674,4 +2985,4 @@ PORTAL_HTML = r"""<!DOCTYPE html>
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8000"))
     debug_mode = os.environ.get("FLASK_DEBUG", "").lower() in {"1", "true", "yes"}
-    app.run(host="0.0.0.0", port=port, debug=debug_mode)
+    app.run(host="127.0.0.1", port=port, debug=debug_mode)

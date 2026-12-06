@@ -1,3 +1,6 @@
 flask>=3.1,<4
 gunicorn>=23,<27
 pymssql>=2.3.11,<3
+mssql-python>=1.19,<2
+azure-monitor-opentelemetry-exporter>=1.0.0b60,<2
+opentelemetry-sdk>=1.39,<2

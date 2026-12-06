@@ -22,3 +22,11 @@ dist/
 build/
 *.zip
 .DS_Store
+
+# Deployment credentials
+*.PublishSettings
+*.publishsettings
+*.pubxml.user
+*.pem
+*.key
+*.pfx
