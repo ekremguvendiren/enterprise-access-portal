@@ -1,0 +1,56 @@
+# Enterprise Access Portal
+
+A Flask application for submitting, reviewing, and auditing cloud access requests. The portal runs on Linux Azure App Service with Microsoft Entra ID and supports Azure SQL Database and SQLite.
+
+[Open the portal](https://access-request-portal-demo-eybjethwdkf3ena0.swedencentral-01.azurewebsites.net/.auth/login/aad?post_login_redirect_uri=/) · [Deployment workflow](../../actions/workflows/deploy-azure.yml)
+
+## Features
+
+- **Request workspace** — Submit access requests, search by resource or requester, and track decisions.
+- **Approval queue** — Approvers can approve or reject requests, add decision notes, and export all requests as CSV or JSON.
+- **Azure RBAC and PIM guidance** — Review role scope and estimated expiration. Time-limited requests use the approval date when available and otherwise use the submission date. Provisioning is handled separately.
+- **Teams activity** — Inspect and replay Adaptive Card v1.4 messages. Without a webhook, payloads stay in the event log.
+- **Operations** — View the active database engine, connection status, and latency at `/health`. The Architecture tab includes deployment details and illustrative Azure costs.
+
+## Run locally
+
+Use Python 3.11 or later.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+
+export DEV_USER_EMAIL=approver@example.com
+export APPROVER_EMAILS=approver@example.com
+python app.py
+```
+
+Open [http://localhost:8000](http://localhost:8000). Local SQLite creates `portal.db` next to `app.py` and seeds sample requests on first initialization. Set `PORTAL_DB_PATH` to choose a different file. The development server and demo identity are intended for local use.
+
+## Azure deployment
+
+The GitHub Actions workflow deploys pushes to `main` to the Linux App Service `access-request-portal-demo`. It installs the dependencies, checks that the portal starts with SQLite, signs in through Azure OIDC, and deploys the application package.
+
+1. Enable Microsoft Entra ID authentication on the App Service and require authentication for portal routes.
+2. Grant the GitHub deployment identity **Website Contributor** on the target App Service and federate it with this repository's `main` branch. Use the subject emitted by GitHub Actions for that repository and branch.
+3. In GitHub, configure `AZURE_RESOURCE_GROUP` as a repository variable. Configure `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID` as repository secrets.
+4. Configure application settings on App Service. Use a persistent path such as `/home/data/portal.db` for hosted SQLite. Review the deployment run and verify `/health` from an authenticated session or inside the container.
+
+| Setting | Purpose |
+| --- | --- |
+| `APPROVER_EMAILS` | Comma- or semicolon-separated Entra account names allowed to review and export requests. |
+| `AZURE_SQL_SERVER`, `AZURE_SQL_DATABASE`, `AZURE_SQL_USER`, `AZURE_SQL_PASSWORD` | Set all four to select Azure SQL. The app uses `pymssql` with required TLS encryption and initializes its tables on first connection. |
+| `PORTAL_DB_PATH` | SQLite file location. Used when the Azure SQL settings are incomplete. |
+| `NOTIFY_WEBHOOK_URL` | Optional Teams Workflows URL for Adaptive Card delivery. |
+| `FLASK_SECRET_KEY` | Optional shared Flask session signing key. The selected database supplies a shared fallback. |
+
+Azure SQL outages return a database error from `/health` with HTTP 503. SQLite records stay in the SQLite file when the engine changes. Plan a data migration if you need historical records in Azure SQL.
+
+## Project layout
+
+| Path | Purpose |
+| --- | --- |
+| `app.py` | Flask routes, database adapters, request workspace, and Teams integration. |
+| `requirements.txt` | Runtime dependencies. |
+| `.github/workflows/deploy-azure.yml` | Smoke check and Azure App Service deployment. |

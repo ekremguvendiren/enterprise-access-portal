@@ -1,4 +1,4 @@
-name: Azure App Service dağıtımı
+name: Deploy to Azure App Service
 
 on:
   push:
@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Uygulamayı doğrula ve paketle
+      - name: Verify and package the application
         run: |
           python -m pip install -r requirements.txt
           PORTAL_DB_PATH="$RUNNER_TEMP/portal-smoke.db" python -c 'from app import app; assert app.test_client().get("/health").status_code == 200'
@@ -33,7 +33,7 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - name: Linux çalışma ortamını yapılandır
+      - name: Configure the Linux runtime
         run: |
           az webapp config set --resource-group "$AZURE_RESOURCE_GROUP" --name "$AZURE_WEBAPP_NAME" \
             --linux-fx-version 'PYTHON|3.11' \
@@ -41,7 +41,7 @@ jobs:
             --output none
           az webapp config appsettings set --resource-group "$AZURE_RESOURCE_GROUP" --name "$AZURE_WEBAPP_NAME" \
             --settings SCM_DO_BUILD_DURING_DEPLOYMENT=true --output none
-      - name: Azure App Service'e dağıt
+      - name: Deploy the application
         uses: azure/webapps-deploy@v3
         with:
           app-name: ${{ env.AZURE_WEBAPP_NAME }}

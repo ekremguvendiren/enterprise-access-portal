@@ -1,7 +1,7 @@
 """
-Kurumsal Erişim ve Destek Talep Portalı
-Azure App Service (Linux · Python 3.11 · Gunicorn) uyumlu,
-düşük maliyetli / kredi dostu tek dosya Flask uygulaması.
+Enterprise Access Portal
+Flask application for Azure App Service and local development.
+Supports Azure SQL Database and SQLite.
 """
 
 from __future__ import annotations
@@ -40,12 +40,12 @@ from flask import (
 )
 
 # ---------------------------------------------------------------------------
-# Uygulama Yapılandırması ve Sabitler
+# Application configuration
 # ---------------------------------------------------------------------------
 
 APP_VERSION = "1.0.0"
-APP_TITLE = "Kurumsal Erişim & Destek Talep Portalı"
-APP_SUBTITLE = "Azure App Service · Python 3.11 · Microsoft Entra ID"
+APP_TITLE = "Enterprise Access Portal"
+APP_SUBTITLE = "Cloud access management"
 FOOTER_LABEL = f"v{APP_VERSION} · Enterprise Cloud Portal"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -66,38 +66,94 @@ logger = logging.getLogger("enterprise_access_portal")
 
 TARGET_SYSTEMS = [
     "Azure Subscription (Contributor)",
-    "Microsoft Entra ID Grubu",
-    "Azure Key Vault Erişimi",
+    "Microsoft Entra ID group",
+    "Azure Key Vault",
     "Microsoft 365 / SharePoint",
     "Azure DevOps / GitHub Enterprise",
-    "Azure SQL / Storage Hesabı",
-    "Diğer Kurumsal Kaynak",
+    "Azure SQL / Storage account",
+    "Other enterprise resource",
 ]
 
 ACCESS_LEVELS = [
-    "Okuma (Reader)",
-    "Katkıcı (Contributor)",
-    "Yönetici (Owner / Admin)",
-    "JIT / PIM Geçici Yetki",
+    "Reader",
+    "Contributor",
+    "Owner",
+    "JIT / PIM",
 ]
 
 DURATIONS = [
-    "7 Gün",
-    "30 Gün",
-    "90 Gün",
-    "Kalıcı (Gerekçeli)",
+    "7 days",
+    "30 days",
+    "90 days",
+    "Permanent",
 ]
 
 PRIORITIES = [
     "Normal",
-    "Yüksek",
-    "Acil (SLA)",
+    "High",
+    "Urgent",
 ]
 
-STATUS_PENDING = "Bekleyen"
-STATUS_APPROVED = "Onaylanan"
-STATUS_REJECTED = "Reddedilen"
+STATUS_PENDING = "Pending"
+STATUS_APPROVED = "Approved"
+STATUS_REJECTED = "Rejected"
 VALID_STATUSES = {STATUS_PENDING, STATUS_APPROVED, STATUS_REJECTED}
+
+# Normalize legacy choices at the application boundary without rewriting historical records.
+LEGACY_REQUEST_VALUES = {
+    "status": {"Bekleyen": STATUS_PENDING, "Onaylanan": STATUS_APPROVED, "Reddedilen": STATUS_REJECTED},
+    "target_system": {
+        "Microsoft Entra ID Grubu": TARGET_SYSTEMS[1],
+        "Azure Key Vault Erişimi": TARGET_SYSTEMS[2],
+        "Azure SQL / Storage Hesabı": TARGET_SYSTEMS[5],
+        "Diğer Kurumsal Kaynak": TARGET_SYSTEMS[6],
+    },
+    "access_level": {
+        "Okuma (Reader)": ACCESS_LEVELS[0],
+        "Katkıcı (Contributor)": ACCESS_LEVELS[1],
+        "Yönetici (Owner / Admin)": ACCESS_LEVELS[2],
+        "JIT / PIM Geçici Yetki": ACCESS_LEVELS[3],
+    },
+    "duration": {"7 Gün": DURATIONS[0], "30 Gün": DURATIONS[1], "90 Gün": DURATIONS[2], "Kalıcı (Gerekçeli)": DURATIONS[3]},
+    "priority": {"Yüksek": PRIORITIES[1], "Acil (SLA)": PRIORITIES[2]},
+}
+LEGACY_EVENTS = {
+    "TALEP_OLUSTURULDU": "REQUEST_CREATED",
+    "TALEP_ONAYLANDI": "REQUEST_APPROVED",
+    "TALEP_REDDEDILDI": "REQUEST_REJECTED",
+}
+EVENT_LABELS = {
+    "REQUEST_CREATED": "Submitted",
+    "REQUEST_APPROVED": "Approved",
+    "REQUEST_REJECTED": "Rejected",
+}
+LEGACY_WEBHOOK_STATUS = {
+    "Hazır Mod": "Log only",
+    "Gönderildi": "Delivered",
+    "Yapılandırma Hatası": "Configuration error",
+    "Bağlantı Hatası": "Connection error",
+    "Hata": "Error",
+}
+
+
+def _request_value(field: str, value: str) -> str:
+    return LEGACY_REQUEST_VALUES[field].get(value, value)
+
+
+def _request_view(row) -> dict[str, Any]:
+    return {
+        field: _request_value(field, value) if field in LEGACY_REQUEST_VALUES else value
+        for field, value in dict(row).items()
+    }
+
+
+def _event_view(row) -> dict[str, Any]:
+    event = dict(row)
+    event["event_type"] = LEGACY_EVENTS.get(event["event_type"], event["event_type"])
+    event["event_label"] = EVENT_LABELS.get(event["event_type"], event["event_type"])
+    title, separator, suffix = event["webhook_status"].partition(" (")
+    event["webhook_status"] = LEGACY_WEBHOOK_STATUS.get(title, title) + separator + suffix
+    return event
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -110,7 +166,7 @@ if os.environ.get("WEBSITE_SITE_NAME"):
 
 
 # ---------------------------------------------------------------------------
-# Veritabanı Bağlantısı, Şema Yönetimi ve Başlangıç Verileri
+# Database connections and schema initialization
 # ---------------------------------------------------------------------------
 
 
@@ -120,7 +176,7 @@ def _open_sqlite_connection() -> sqlite3.Connection:
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
     except sqlite3.OperationalError:
-        # Azure Files / bazı ağ dosya sistemlerinde WAL desteklenmeyebilir.
+        # Some network filesystems cannot use WAL mode.
         pass
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
@@ -200,36 +256,38 @@ def build_teams_adaptive_card(
     actor_email: str,
     portal_url: str,
 ) -> dict[str, Any]:
-    """Gerçek Microsoft Teams Adaptive Card v1.4 JSON yükü üretir."""
-    if event_type == "TALEP_OLUSTURULDU":
-        headline = "Yeni Erişim Talebi Oluşturuldu"
+    """Build a Microsoft Teams Adaptive Card v1.4 payload."""
+    event_type = LEGACY_EVENTS.get(event_type, event_type)
+    req_row = _request_view(req_row)
+    if event_type == "REQUEST_CREATED":
+        headline = "New access request"
         accent_color = "Accent"
-        badge_text = "BEKLEYEN ONAY"
-    elif event_type == "TALEP_ONAYLANDI":
-        headline = "Erişim Talebi Onaylandı"
+        badge_text = "PENDING REVIEW"
+    elif event_type == "REQUEST_APPROVED":
+        headline = "Access request approved"
         accent_color = "Good"
-        badge_text = "ONAYLANDI"
+        badge_text = "APPROVED"
     else:
-        headline = "Erişim Talebi Reddedildi"
+        headline = "Access request rejected"
         accent_color = "Attention"
-        badge_text = "REDDEDİLDİ"
+        badge_text = "REJECTED"
 
     facts: list[dict[str, str]] = [
-        {"title": "Talep Kodu", "value": req_row["request_code"]},
-        {"title": "Talep Eden", "value": req_row["requester_email"]},
-        {"title": "Hedef Sistem", "value": req_row["target_system"]},
-        {"title": "Kaynak / Grup", "value": req_row["resource_detail"]},
-        {"title": "Erişim Seviyesi", "value": req_row["access_level"]},
-        {"title": "Süre / Öncelik", "value": f"{req_row['duration']} · {req_row['priority']}"},
-        {"title": "Durum", "value": req_row["status"]},
-        {"title": "İşlem Yapan", "value": actor_email},
-        {"title": "Zaman (UTC)", "value": _utc_now_iso()},
+        {"title": "Request ID", "value": req_row["request_code"]},
+        {"title": "Requester", "value": req_row["requester_email"]},
+        {"title": "Target system", "value": req_row["target_system"]},
+        {"title": "Resource or group", "value": req_row["resource_detail"]},
+        {"title": "Access role", "value": req_row["access_level"]},
+        {"title": "Duration / Priority", "value": f"{req_row['duration']} · {req_row['priority']}"},
+        {"title": "Status", "value": req_row["status"]},
+        {"title": "Actor", "value": actor_email},
+        {"title": "Time (UTC)", "value": _utc_now_iso()},
     ]
 
     if req_row.get("rejection_reason"):
-        facts.append({"title": "Red Sebebi", "value": str(req_row["rejection_reason"])})
+        facts.append({"title": "Rejection reason", "value": str(req_row["rejection_reason"])})
     elif req_row.get("decision_note"):
-        facts.append({"title": "Karar Notu", "value": str(req_row["decision_note"])})
+        facts.append({"title": "Decision note", "value": str(req_row["decision_note"])})
 
     body: list[dict[str, Any]] = [
         {
@@ -288,7 +346,7 @@ def build_teams_adaptive_card(
         },
         {
             "type": "TextBlock",
-            "text": f"İş Gerekçesi: {req_row['justification']}",
+            "text": f"Business justification: {req_row['justification']}",
             "wrap": True,
             "spacing": "Medium",
             "isSubtle": True,
@@ -304,7 +362,7 @@ def build_teams_adaptive_card(
         "actions": [
             {
                 "type": "Action.OpenUrl",
-                "title": "Portalda Talebi Görüntüle",
+                "title": "View in portal",
                 "url": portal_url,
             }
         ],
@@ -324,21 +382,21 @@ def build_teams_adaptive_card(
 
 def dispatch_teams_webhook(payload: dict[str, Any]) -> tuple[str, str]:
     """
-    NOTIFY_WEBHOOK_URL ortam değişkeni varsa HTTP POST gönderir;
-    yoksa kredi dostu 'Hazır Mod' olarak kaydeder.
+    Send the card over HTTP when NOTIFY_WEBHOOK_URL is set.
+    Keep the payload in the event log when delivery is disabled.
     """
     webhook_url = os.environ.get("NOTIFY_WEBHOOK_URL", "").strip()
     if not webhook_url:
         return (
-            "Hazır Mod",
-            "NOTIFY_WEBHOOK_URL tanımlı değil; Adaptive Card v1.4 JSON veritabanındaki olay günlüğüne kaydedildi.",
+            "Log only",
+            "The card was saved to the event log. No webhook URL is configured.",
         )
 
     parsed = urllib.parse.urlparse(webhook_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return (
-            "Yapılandırma Hatası",
-            "NOTIFY_WEBHOOK_URL geçerli bir http/https adresi değil.",
+            "Configuration error",
+            "NOTIFY_WEBHOOK_URL must be a valid HTTP or HTTPS URL.",
         )
 
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -356,20 +414,20 @@ def dispatch_teams_webhook(payload: dict[str, Any]) -> tuple[str, str]:
         with urllib.request.urlopen(req, timeout=5) as resp:
             status_code = getattr(resp, "status", 200)
             return (
-                f"Gönderildi (HTTP {status_code})",
-                f"Teams Webhook uç noktasına başarıyla iletildi (HTTP {status_code}).",
+                f"Delivered (HTTP {status_code})",
+                f"Delivered to the Teams webhook (HTTP {status_code}).",
             )
     except urllib.error.HTTPError as exc:
         logger.warning("Webhook HTTPError: %s", exc.code)
         return (
-            f"Hata (HTTP {exc.code})",
-            f"Webhook hedefi HTTP {exc.code} yanıtı döndürdü.",
+            f"Error (HTTP {exc.code})",
+            f"The webhook returned HTTP {exc.code}.",
         )
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         logger.warning("Webhook delivery error: %s", exc)
         return (
-            "Bağlantı Hatası",
-            f"Webhook iletimi zaman aşımına uğradı veya erişilemedi: {exc}",
+            "Connection error",
+            f"The webhook could not be reached: {exc}",
         )
 
 
@@ -381,8 +439,8 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition
 
 def init_db_and_secret() -> str:
     """
-    Veritabanı tablolarını, uyumluluk sütunlarını, örnek demo verilerini
-    ve çoklu Gunicorn worker'lar için ortak oturum anahtarını hazırlar.
+    Initialize the SQLite schema and sample data.
+    Use a shared session secret across Gunicorn workers.
     """
     db_dir = os.path.dirname(os.path.abspath(DB_PATH))
     if db_dir and not os.path.exists(db_dir):
@@ -416,7 +474,7 @@ def init_db_and_secret() -> str:
                     duration TEXT NOT NULL,
                     priority TEXT NOT NULL,
                     justification TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'Bekleyen',
+                    status TEXT NOT NULL DEFAULT 'Pending',
                     decision_by TEXT,
                     decision_at TEXT,
                     decision_note TEXT,
@@ -456,7 +514,7 @@ def init_db_and_secret() -> str:
                 "CREATE INDEX IF NOT EXISTS idx_event_logs_created ON event_logs(id DESC)"
             )
 
-            # Ortam değişkeninde SECRET_KEY yoksa tüm Gunicorn worker'ları aynı anahtarı paylaşsın.
+            # Share the fallback session secret across Gunicorn workers.
             secret_row = conn.execute(
                 "SELECT value FROM portal_meta WHERE key = 'session_secret'"
             ).fetchone()
@@ -469,7 +527,7 @@ def init_db_and_secret() -> str:
                     (db_secret,),
                 )
 
-            # Yalnızca tablo ilk kez oluşturulup boşsa kurumsal demo kayıtlarını ekle.
+            # Seed sample records only on the first initialization of an empty database.
             seeded = conn.execute(
                 "SELECT value FROM portal_meta WHERE key = 'demo_seeded_v1'"
             ).fetchone()
@@ -481,68 +539,68 @@ def init_db_and_secret() -> str:
                         "requester_email": "ahmet.yilmaz@contoso.onmicrosoft.com",
                         "target_system": "Azure Subscription (Contributor)",
                         "resource_detail": "sub-prod-emea-01 / rg-aks-workload",
-                        "access_level": "JIT / PIM Geçici Yetki",
-                        "duration": "7 Gün",
-                        "priority": "Acil (SLA)",
-                        "justification": "AKS kümesi ağ politikası ve Ingress TLS sertifika yenilemesi için geçici erişim.",
+                        "access_level": "JIT / PIM",
+                        "duration": "7 days",
+                        "priority": "Urgent",
+                        "justification": "Temporary access to update the AKS network policy and renew the ingress TLS certificate.",
                         "status": STATUS_PENDING,
                         "decision_by": None,
                         "decision_at": None,
                         "decision_note": None,
                         "rejection_reason": None,
                         "created_at": "2026-12-05 09:15:00 UTC",
-                        "event_type": "TALEP_OLUSTURULDU",
+                        "event_type": "REQUEST_CREATED",
                         "actor": "ahmet.yilmaz@contoso.onmicrosoft.com",
                     },
                     {
                         "requester_email": "zeynep.kaya@contoso.onmicrosoft.com",
-                        "target_system": "Azure Key Vault Erişimi",
+                        "target_system": "Azure Key Vault",
                         "resource_detail": "kv-finops-prod-weu (Secret Reader)",
-                        "access_level": "Okuma (Reader)",
-                        "duration": "30 Gün",
-                        "priority": "Yüksek",
-                        "justification": "FinOps maliyet raporlama servisinin Key Vault referans doğrulaması.",
+                        "access_level": "Reader",
+                        "duration": "30 days",
+                        "priority": "High",
+                        "justification": "Validate the Key Vault reference used by the FinOps reporting service.",
                         "status": STATUS_APPROVED,
                         "decision_by": "cloud.director@contoso.onmicrosoft.com",
                         "decision_at": "2026-12-05 10:02:14 UTC",
-                        "decision_note": "En az yetki ilkesine uygun, 30 gün ile sınırlandırıldı.",
+                        "decision_note": "Approved for 30 days with minimum required access.",
                         "rejection_reason": None,
                         "created_at": "2026-12-05 08:40:00 UTC",
-                        "event_type": "TALEP_ONAYLANDI",
+                        "event_type": "REQUEST_APPROVED",
                         "actor": "cloud.director@contoso.onmicrosoft.com",
                     },
                     {
                         "requester_email": "mert.demir@contoso.onmicrosoft.com",
-                        "target_system": "Microsoft Entra ID Grubu",
+                        "target_system": "Microsoft Entra ID group",
                         "resource_detail": "SG-M365-Copilot-Pilot-Users",
-                        "access_level": "Okuma (Reader)",
-                        "duration": "90 Gün",
+                        "access_level": "Reader",
+                        "duration": "90 days",
                         "priority": "Normal",
-                        "justification": "Çözüm mimarisi müşteri PoC oturumları için pilot lisans grubu üyeliği.",
+                        "justification": "Pilot license group membership for customer proof-of-concept sessions.",
                         "status": STATUS_APPROVED,
                         "decision_by": "solutions.director@contoso.onmicrosoft.com",
                         "decision_at": "2026-12-04 16:20:45 UTC",
-                        "decision_note": "Pilot kapsamına dahil edildi.",
+                        "decision_note": "Approved for the pilot.",
                         "rejection_reason": None,
                         "created_at": "2026-12-04 14:10:00 UTC",
-                        "event_type": "TALEP_ONAYLANDI",
+                        "event_type": "REQUEST_APPROVED",
                         "actor": "solutions.director@contoso.onmicrosoft.com",
                     },
                     {
                         "requester_email": "can.ozturk@contoso.onmicrosoft.com",
-                        "target_system": "Azure SQL / Storage Hesabı",
+                        "target_system": "Azure SQL / Storage account",
                         "resource_detail": "sql-erp-prod-01 (Owner)",
-                        "access_level": "Yönetici (Owner / Admin)",
-                        "duration": "Kalıcı (Gerekçeli)",
+                        "access_level": "Owner",
+                        "duration": "Permanent",
                         "priority": "Normal",
-                        "justification": "Veritabanı yedekleme ayarlarını incelemek için kalıcı Owner yetkisi talebi.",
+                        "justification": "Permanent Owner access requested to review database backup settings.",
                         "status": STATUS_REJECTED,
                         "decision_by": "cloud.director@contoso.onmicrosoft.com",
                         "decision_at": "2026-12-04 13:05:11 UTC",
                         "decision_note": None,
-                        "rejection_reason": "Üretim ortamında kalıcı Owner yetkisi verilmez; lütfen 7 günlük JIT / Reader erişimi talep ediniz.",
+                        "rejection_reason": "Request seven-day JIT or Reader access to review production backup settings.",
                         "created_at": "2026-12-04 11:30:00 UTC",
-                        "event_type": "TALEP_REDDEDILDI",
+                        "event_type": "REQUEST_REJECTED",
                         "actor": "cloud.director@contoso.onmicrosoft.com",
                     },
                 ]
@@ -603,8 +661,8 @@ def init_db_and_secret() -> str:
                             req_code,
                             rec["event_type"],
                             rec["actor"],
-                            "Hazır Mod",
-                            "Başlangıç demo kaydı · NOTIFY_WEBHOOK_URL yapılandırıldığında canlı iletilir.",
+                            "Log only",
+                            "Sample event. Configure NOTIFY_WEBHOOK_URL to deliver future events.",
                             json.dumps(card_json, ensure_ascii=False, indent=2),
                             rec["decision_at"] or rec["created_at"],
                         ),
@@ -625,13 +683,13 @@ def init_db_and_secret() -> str:
             if conn is not None:
                 conn.close()
 
-    raise RuntimeError(f"SQLite veritabanı başlatılamadı: {last_err}")
+    raise RuntimeError(f"SQLite initialization failed: {last_err}")
 
 
 def _init_azure_schema() -> str:
     db = AzureSqlConnection()
     try:
-        # Tek şema işlemi ve ortak oturum anahtarı için worker'ları sırala.
+        # Serialize schema initialization and session secret creation across workers.
         schema = db.execute("""
             SET XACT_ABORT ON;
             DECLARE @result int;
@@ -657,7 +715,7 @@ def _init_azure_schema() -> str:
                     duration nvarchar(80) NOT NULL,
                     priority nvarchar(80) NOT NULL,
                     justification nvarchar(max) NOT NULL,
-                    status nvarchar(40) NOT NULL DEFAULT N'Bekleyen',
+                    status nvarchar(40) NOT NULL DEFAULT N'Pending',
                     decision_by nvarchar(320) NULL,
                     decision_at nvarchar(32) NULL,
                     decision_note nvarchar(max) NULL,
@@ -711,7 +769,7 @@ if DB_ENGINE == "sqlite":
     sqlite_secret = init_db_and_secret()
     app.secret_key = app.secret_key or sqlite_secret
 else:
-    # Flask oturumu açılmadan önce hazırla; geçici Azure kesintilerinde sonraki istek yeniden dener.
+    # Initialize before Flask opens its session. Retry transient failures on the next request.
     azure_schema_ready = False
     azure_init_lock = Lock()
     flask_wsgi_app = app.wsgi_app
@@ -727,7 +785,7 @@ else:
                         app.secret_key = app.secret_key or azure_secret
                         azure_schema_ready = True
                     except Exception as exc:
-                        logger.warning("Azure SQL şeması başlatılamadı (%s).", type(exc).__name__)
+                        logger.warning("Azure SQL schema initialization failed (%s).", type(exc).__name__)
                         environ["portal.db_unavailable"] = True
         return flask_wsgi_app(environ, start_response)
 
@@ -737,11 +795,11 @@ else:
 @app.before_request
 def check_database_startup():
     if request.environ.get("portal.db_unavailable") and request.endpoint != "health":
-        abort(503, description="Azure SQL şu anda kullanılamıyor.")
+        abort(503, description="Azure SQL is temporarily unavailable.")
 
 
 # ---------------------------------------------------------------------------
-# Microsoft Entra ID (Easy Auth) & Yetki Yardımcıları
+# Microsoft Entra ID and authorization
 # ---------------------------------------------------------------------------
 
 
@@ -781,8 +839,8 @@ def _decode_easy_auth_principal(header_val: str) -> dict[str, Any]:
 
 def get_current_user() -> dict[str, Any]:
     """
-    Microsoft Entra ID (Easy Auth) kimliğini X-MS-CLIENT-PRINCIPAL-NAME üzerinden okur.
-    Yerel geliştirme ortamında başlık yoksa DEV_USER_EMAIL veya demo kimliğini kullanır.
+    Read the authenticated identity from X-MS-CLIENT-PRINCIPAL-NAME.
+    Local development can use DEV_USER_EMAIL or a demo identity.
     """
     principal_name = request.headers.get("X-MS-CLIENT-PRINCIPAL-NAME", "").strip()
     principal_header = request.headers.get("X-MS-CLIENT-PRINCIPAL", "").strip()
@@ -796,7 +854,7 @@ def get_current_user() -> dict[str, Any]:
     else:
         dev_email = "" if os.environ.get("WEBSITE_SITE_NAME") else os.environ.get("DEV_USER_EMAIL", "").strip()
         email = dev_email or "demo.kullanici@contoso.onmicrosoft.com"
-        auth_source = "Yerel Önizleme (DEV_USER_EMAIL)" if dev_email else "Yerel Demo Modu"
+        auth_source = "Local development" if dev_email else "Local demo"
         easy_auth_active = False
 
     approvers = _parse_approver_emails()
@@ -806,7 +864,7 @@ def get_current_user() -> dict[str, Any]:
         "email": email,
         "display_name": claims_info.get("display_name") or email.split("@")[0],
         "is_approver": is_approver,
-        "role_label": "Yetkili" if is_approver else "Kullanıcı",
+        "role_label": "Approver" if is_approver else "Requester",
         "auth_source": auth_source,
         "idp": principal_idp or claims_info.get("auth_typ") or ("aad" if easy_auth_active else "local"),
         "tenant_id": claims_info.get("tenant_id") or os.environ.get("GRAPH_TENANT_ID", ""),
@@ -828,7 +886,7 @@ def verify_csrf_token() -> None:
     expected = session.get("csrf_token", "")
     submitted = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token", "")
     if not expected or not submitted or not secrets.compare_digest(expected, submitted):
-        abort(400, description="Güvenlik doğrulaması (CSRF) başarısız oldu. Sayfayı yenileyip tekrar deneyin.")
+        abort(400, description="Security verification failed. Refresh the page and try again.")
 
 
 def approver_required(fn):
@@ -836,7 +894,7 @@ def approver_required(fn):
     def wrapper(*args, **kwargs):
         user = get_current_user()
         if not user["is_approver"]:
-            abort(403, description="Bu işlem için Yetkili (Approver) rolü gereklidir.")
+            abort(403, description="This action requires the approver role.")
         return fn(*args, **kwargs)
 
     return wrapper
@@ -902,7 +960,7 @@ def _collect_architecture_status(user: dict[str, Any]) -> dict[str, Any]:
         or os.environ.get("SECRET_KEY", "").strip()
     )
     azure_site_name = os.environ.get("WEBSITE_SITE_NAME", "").strip()
-    azure_sku = os.environ.get("WEBSITE_SKU", "").strip() or "Linux App Service (B1 / Free Uygun)"
+    azure_sku = os.environ.get("WEBSITE_SKU", "").strip() or "Linux App Service (B1 / Free)"
 
     db_size_kb = 0.0
     if DB_ENGINE == "sqlite" and os.path.exists(DB_PATH):
@@ -916,7 +974,7 @@ def _collect_architecture_status(user: dict[str, Any]) -> dict[str, Any]:
         "app_insights_configured": app_insights_configured,
         "key_vault_configured": key_vault_configured,
         "custom_secret_configured": custom_secret_configured,
-        "azure_site_name": azure_site_name or "Yerel / Demo Ortamı",
+        "azure_site_name": azure_site_name or "Local development",
         "azure_sku": azure_sku,
         "db_engine": DB_ENGINE,
         "db_size_kb": db_size_kb,
@@ -926,13 +984,13 @@ def _collect_architecture_status(user: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# HTTP Rotaları
+# HTTP routes
 # ---------------------------------------------------------------------------
 
 
 @app.route("/health", methods=["GET"])
 def health():
-    """Azure App Service sağlık kontrolü ve düşük maliyetli telemetri ucu."""
+    """Report application and database health."""
     started = request.environ.get("portal.db_started", time.perf_counter())
     db_status = "ok"
     request_count = 0
@@ -941,12 +999,12 @@ def health():
 
     try:
         if request.environ.get("portal.db_unavailable"):
-            raise RuntimeError("Azure SQL başlatılamadı.")
+            raise RuntimeError("Azure SQL initialization failed.")
         db = get_db()
         request_count = db.execute("SELECT COUNT(*) AS total FROM access_requests").fetchone()["total"]
         event_count = db.execute("SELECT COUNT(*) AS total FROM event_logs").fetchone()["total"]
     except Exception as exc:
-        logger.warning("Veritabanı sağlık kontrolü başarısız (%s).", type(exc).__name__)
+        logger.warning("Database health check failed (%s).", type(exc).__name__)
         db_status = "error"
         http_code = 503
 
@@ -993,10 +1051,10 @@ def health():
 
 
 ROLE_SECURITY_NOTES = dict(zip(ACCESS_LEVELS, (
-    "Reader kaynakları görüntüler. Rolü gerekli kaynak kapsamıyla sınırlandırın.",
-    "Contributor kaynakları değiştirebilir ve silebilir. Rol atayamaz. En dar kapsamı kullanın.",
-    "Owner kaynakları yönetebilir ve rol atayabilir. Atamayı dar kapsamda ve tercihen PIM üzerinden yapın.",
-    "PIM etkinleştirmesini süreyle sınırlandırın ve MFA ile onay koşullarını uygulayın.",
+    "Reader can view resources. Assign access at the required resource scope.",
+    "Contributor can change and delete resources. Use the narrowest scope.",
+    "Owner can manage resources and assign roles. Use a narrow scope and prefer PIM.",
+    "Set a PIM activation limit and require MFA and approval.",
 )))
 DURATION_DAYS = dict(zip(DURATIONS[:3], (7, 30, 90)))
 AUDIT_COLUMNS = (
@@ -1008,7 +1066,7 @@ AUDIT_COLUMNS = (
 
 
 def _access_timing(row: dict[str, Any]) -> dict[str, Any]:
-    role_note = ROLE_SECURITY_NOTES.get(row["access_level"], "Rolü ve kaynak kapsamını doğrulayın.")
+    role_note = ROLE_SECURITY_NOTES.get(row["access_level"], "Verify the role and resource scope.")
     days = DURATION_DAYS.get(row["duration"])
     estimated_end = None
     if days:
@@ -1019,18 +1077,18 @@ def _access_timing(row: dict[str, Any]) -> dict[str, Any]:
             estimated_end = (started + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S UTC")
         except (TypeError, ValueError, OverflowError):
             pass
-        basis = "onay" if approved_at else "talep"
-        duration_note = f"{days} günlük süre için tahmin {basis} tarihinden hesaplanır."
+        basis = "approval" if approved_at else "request"
+        duration_note = f"The {days}-day estimate uses the {basis} date."
         if row["status"] == STATUS_REJECTED:
-            duration_note += " Reddedilen talebin tarihi varsayımsaldır."
+            duration_note += " The date shown is hypothetical for a rejected request."
         if row["access_level"] == ACCESS_LEVELS[3]:
-            duration_note += " PIM etkinleştirme süresi ayrıca PIM ilkesiyle belirlenir."
+            duration_note += " The PIM policy sets the activation duration."
     elif row["duration"] == DURATIONS[3]:
-        duration_note = "Kalıcı talep için gerekçe ve düzenli erişim gözden geçirmesi gerekir."
+        duration_note = "Permanent access requires justification and regular access reviews."
         if row["access_level"] == ACCESS_LEVELS[3]:
-            duration_note += " Kalıcı uygunlukta bile PIM etkinleştirmesi süreyle sınırlandırılır."
+            duration_note += " PIM activations are time-limited even for permanent eligibility."
     else:
-        duration_note = "Talep süresini doğrulayın."
+        duration_note = "Verify the requested duration."
     return {
         "security_note": role_note,
         "duration_note": duration_note,
@@ -1055,7 +1113,7 @@ def audit_export(export_format: str):
     rows = get_db().execute("SELECT * FROM access_requests ORDER BY id DESC").fetchall()
     records = []
     for row in rows:
-        record = dict(row)
+        record = _request_view(row)
         record.update(_access_timing(record))
         records.append({column: record.get(column) for column in AUDIT_COLUMNS})
 
@@ -1082,7 +1140,7 @@ def index():
     allowed_tabs = {"requests", "teams", "architecture"} if user["is_approver"] else {"requests"}
     active_tab = requested_tab if requested_tab in allowed_tabs else "requests"
 
-    status_filter = request.args.get("status", "Tümü").strip()
+    status_filter = _request_value("status", request.args.get("status", "All").strip())
     search_query = request.args.get("q", "").strip()
 
     if user["is_approver"]:
@@ -1099,7 +1157,7 @@ def index():
             (user["email"],),
         ).fetchall()
 
-    all_requests = [dict(r) for r in base_rows]
+    all_requests = [_request_view(row) for row in base_rows]
 
     kpi = {
         "total": len(all_requests),
@@ -1128,13 +1186,13 @@ def index():
         row.update(_access_timing(row))
 
     events: list[dict[str, Any]] = []
-    if user["is_approver"]:
+    if active_tab == "teams":
         event_rows = db.execute(
             "SELECT TOP (100) * FROM event_logs ORDER BY id DESC"
             if DB_ENGINE == "azure-sql"
             else "SELECT * FROM event_logs ORDER BY id DESC LIMIT 100"
         ).fetchall()
-        events = [dict(e) for e in event_rows]
+        events = [_event_view(row) for row in event_rows]
 
     arch_status = _collect_architecture_status(user) if user["is_approver"] else {}
 
@@ -1146,6 +1204,7 @@ def index():
         user=user,
         csrf_token=get_csrf_token(),
         active_tab=active_tab,
+        compose=request.args.get("compose") == "1",
         kpi=kpi,
         requests_list=filtered_requests,
         status_filter=status_filter,
@@ -1165,11 +1224,11 @@ def create_request():
     user = get_current_user()
     db = get_db()
 
-    target_system = request.form.get("target_system", "").strip()
+    target_system = _request_value("target_system", request.form.get("target_system", "").strip())
     resource_detail = request.form.get("resource_detail", "").strip()
-    access_level = request.form.get("access_level", "").strip()
-    duration = request.form.get("duration", "").strip()
-    priority = request.form.get("priority", "").strip()
+    access_level = _request_value("access_level", request.form.get("access_level", "").strip())
+    duration = _request_value("duration", request.form.get("duration", "").strip())
+    priority = _request_value("priority", request.form.get("priority", "").strip())
     justification = request.form.get("justification", "").strip()
 
     if target_system not in TARGET_SYSTEMS:
@@ -1182,12 +1241,12 @@ def create_request():
         priority = PRIORITIES[0]
 
     if not resource_detail or len(resource_detail) < 2:
-        flash("Lütfen hedef kaynak, abonelik veya Entra ID grup adını belirtin.", "error")
-        return redirect(url_for("index", tab="requests"))
+        flash("Enter a resource, subscription, or Entra ID group name.", "error")
+        return redirect(url_for("index", tab="requests", compose=1))
 
     if not justification or len(justification) < 10:
-        flash("Lütfen en az 10 karakterlik net bir iş gerekçesi girin.", "error")
-        return redirect(url_for("index", tab="requests"))
+        flash("Enter a business justification of at least 10 characters.", "error")
+        return redirect(url_for("index", tab="requests", compose=1))
 
     resource_detail = resource_detail[:180]
     justification = justification[:1000]
@@ -1227,14 +1286,14 @@ def create_request():
     webhook_status, _ = _record_event_and_dispatch(
         db=db,
         req_row=row_dict,
-        event_type="TALEP_OLUSTURULDU",
+        event_type="REQUEST_CREATED",
         actor_email=user["email"],
     )
     db.commit()
 
     logger.info("Access request created: %s by %s (webhook=%s)", req_code, user["email"], webhook_status)
     flash(
-        f"{req_code} numaralı erişim talebiniz oluşturuldu. Teams Adaptive Card durumu: {webhook_status}.",
+        f"Request {req_code} submitted. Teams delivery: {webhook_status}.",
         "success",
     )
     return redirect(url_for("index", tab="requests"))
@@ -1249,9 +1308,10 @@ def approve_request(req_id: int):
 
     row = db.execute("SELECT * FROM access_requests WHERE id = ?", (req_id,)).fetchone()
     if not row:
-        abort(404, description="Talep bulunamadı.")
-    if row["status"] != STATUS_PENDING:
-        flash(f"{row['request_code']} talebi zaten '{row['status']}' durumunda.", "error")
+        abort(404, description="Request not found.")
+    current_status = _request_value("status", row["status"])
+    if current_status != STATUS_PENDING:
+        flash(f"{row['request_code']} is already {current_status.lower()}.", "error")
         return redirect(url_for("index", tab="requests"))
 
     decision_note = request.form.get("decision_note", "").strip()[:500] or None
@@ -1263,10 +1323,10 @@ def approve_request(req_id: int):
         SET status = ?, decision_by = ?, decision_at = ?, decision_note = ?, rejection_reason = NULL
         WHERE id = ? AND status = ?
         """,
-        (STATUS_APPROVED, user["email"], decision_at, decision_note, req_id, STATUS_PENDING),
+        (STATUS_APPROVED, user["email"], decision_at, decision_note, req_id, row["status"]),
     )
     if decision.rowcount != 1:
-        flash("Talebin durumu başka bir işlem tarafından değiştirildi.", "error")
+        flash("Someone else already updated this request. Refresh to view the latest status.", "error")
         return redirect(url_for("index", tab="requests"))
 
 
@@ -1276,14 +1336,14 @@ def approve_request(req_id: int):
     webhook_status, _ = _record_event_and_dispatch(
         db=db,
         req_row=updated_row,
-        event_type="TALEP_ONAYLANDI",
+        event_type="REQUEST_APPROVED",
         actor_email=user["email"],
     )
     db.commit()
 
     logger.info("Access request approved: %s by %s", updated_row["request_code"], user["email"])
     flash(
-        f"{updated_row['request_code']} talebi onaylandı (Adaptive Card: {webhook_status}).",
+        f"{updated_row['request_code']} approved. Teams delivery: {webhook_status}.",
         "success",
     )
     return redirect(url_for("index", tab="requests"))
@@ -1298,14 +1358,15 @@ def reject_request(req_id: int):
 
     row = db.execute("SELECT * FROM access_requests WHERE id = ?", (req_id,)).fetchone()
     if not row:
-        abort(404, description="Talep bulunamadı.")
-    if row["status"] != STATUS_PENDING:
-        flash(f"{row['request_code']} talebi zaten '{row['status']}' durumunda.", "error")
+        abort(404, description="Request not found.")
+    current_status = _request_value("status", row["status"])
+    if current_status != STATUS_PENDING:
+        flash(f"{row['request_code']} is already {current_status.lower()}.", "error")
         return redirect(url_for("index", tab="requests"))
 
     rejection_reason = request.form.get("rejection_reason", "").strip()[:600]
     if not rejection_reason or len(rejection_reason) < 5:
-        flash("Reddetme işlemi için en az 5 karakterlik net bir red sebebi girilmelidir.", "error")
+        flash("Enter a rejection reason of at least five characters.", "error")
         return redirect(url_for("index", tab="requests"))
 
     decision_at = _utc_now_iso()
@@ -1315,10 +1376,10 @@ def reject_request(req_id: int):
         SET status = ?, decision_by = ?, decision_at = ?, rejection_reason = ?, decision_note = NULL
         WHERE id = ? AND status = ?
         """,
-        (STATUS_REJECTED, user["email"], decision_at, rejection_reason, req_id, STATUS_PENDING),
+        (STATUS_REJECTED, user["email"], decision_at, rejection_reason, req_id, row["status"]),
     )
     if decision.rowcount != 1:
-        flash("Talebin durumu başka bir işlem tarafından değiştirildi.", "error")
+        flash("Someone else already updated this request. Refresh to view the latest status.", "error")
         return redirect(url_for("index", tab="requests"))
 
 
@@ -1328,14 +1389,14 @@ def reject_request(req_id: int):
     webhook_status, _ = _record_event_and_dispatch(
         db=db,
         req_row=updated_row,
-        event_type="TALEP_REDDEDILDI",
+        event_type="REQUEST_REJECTED",
         actor_email=user["email"],
     )
     db.commit()
 
     logger.info("Access request rejected: %s by %s", updated_row["request_code"], user["email"])
     flash(
-        f"{updated_row['request_code']} talebi reddedildi ve olay günlüğüne işlendi ({webhook_status}).",
+        f"{updated_row['request_code']} rejected. Teams delivery: {webhook_status}.",
         "success",
     )
     return redirect(url_for("index", tab="requests"))
@@ -1348,7 +1409,7 @@ def replay_event_webhook(event_id: int):
     db = get_db()
     ev = db.execute("SELECT * FROM event_logs WHERE id = ?", (event_id,)).fetchone()
     if not ev:
-        abort(404, description="Olay kaydı bulunamadı.")
+        abort(404, description="Event not found.")
 
     payload = json.loads(ev["adaptive_card_json"])
     webhook_status, webhook_detail = dispatch_teams_webhook(payload)
@@ -1359,24 +1420,24 @@ def replay_event_webhook(event_id: int):
         SET webhook_status = ?, webhook_detail = ?
         WHERE id = ?
         """,
-        (webhook_status, f"[Yeniden Test · {_utc_now_iso()}] {webhook_detail}", event_id),
+        (webhook_status, f"[Replay · {_utc_now_iso()}] {webhook_detail}", event_id),
     )
     db.commit()
 
-    flash(f"{ev['request_code']} Adaptive Card gönderim testi sonucu: {webhook_status}", "success")
+    flash(f"{ev['request_code']} Teams delivery: {webhook_status}", "success")
     return redirect(url_for("index", tab="teams"))
 
 
 # ---------------------------------------------------------------------------
-# Kurumsal HTML / CSS / JS Arayüz Şablonu
+# Portal template
 # ---------------------------------------------------------------------------
 
 PORTAL_HTML = r"""<!DOCTYPE html>
-<html lang="tr">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{{ app_title }} · Azure Cloud Portal</title>
+  <title>{{ app_title }}</title>
   <style>
     :root {
       --navy-950: #071324;
@@ -1427,7 +1488,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       min-height: 100vh;
     }
 
-    /* Üst Kurumsal Başlık */
+    /* Header */
     .topbar {
       background: linear-gradient(125deg, var(--navy-950) 0%, var(--navy-900) 48%, var(--azure-800) 100%);
       color: #FFFFFF;
@@ -1553,7 +1614,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       border: 1px solid rgba(255, 255, 255, 0.24);
     }
 
-    /* Sekme Çubuğu */
+    /* Navigation */
     .tabbar-wrap {
       background: var(--surface);
       border-bottom: 1px solid var(--border);
@@ -1592,21 +1653,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       border-bottom-color: var(--azure-600);
     }
 
-    .tab-count {
-      font-size: 0.72rem;
-      font-weight: 700;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: var(--slate-bg);
-      color: var(--text-secondary);
-    }
-
-    .tab-link.active .tab-count {
-      background: var(--azure-50);
-      color: var(--azure-600);
-    }
-
-    /* Ana Konteyner */
+    /* Main container */
     .main {
       flex: 1;
       max-width: 1440px;
@@ -1615,7 +1662,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       padding: 24px 28px 36px;
     }
 
-    /* Bildirim Kutuları */
+    /* Flash messages */
     .flash-stack {
       display: flex;
       flex-direction: column;
@@ -1647,7 +1694,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       border-color: var(--rose-border);
     }
 
-    /* KPI Kartları */
+    /* Request summary cards */
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1718,13 +1765,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       color: var(--text-primary);
     }
 
-    .kpi-sub {
-      margin-top: 6px;
-      font-size: 0.78rem;
-      color: var(--text-muted);
-    }
-
-    /* Ana İş Grid'i */
+    /* Request layout */
     .workspace-grid {
       display: grid;
       grid-template-columns: 375px minmax(0, 1fr);
@@ -1767,7 +1808,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       padding: 20px;
     }
 
-    /* Form Elemanları */
+    /* Form controls */
     .form-group {
       margin-bottom: 14px;
     }
@@ -1864,7 +1905,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     }
     .btn-reject:hover { background: #FEE2E2; }
 
-    /* Filtre Çubuğu & Tablo */
+    /* Filters and table */
     .filter-bar {
       display: flex;
       align-items: center;
@@ -2017,8 +2058,8 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       margin-top: 4px;
     }
 
-    .priority-tag.acil { background: #FEE2E2; color: #991B1B; }
-    .priority-tag.yuksek { background: #FEF3C7; color: #92400E; }
+    .priority-tag.urgent { background: #FEE2E2; color: #991B1B; }
+    .priority-tag.high { background: #FEF3C7; color: #92400E; }
 
     .decision-box {
       margin-top: 6px;
@@ -2046,7 +2087,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       flex-wrap: nowrap;
     }
 
-    /* Teams Adaptive Card & Olay Günlüğü Sekmesi */
+    /* Teams activity */
     .teams-grid {
       display: grid;
       grid-template-columns: 420px minmax(0, 1fr);
@@ -2161,7 +2202,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     .teams-fact-k { color: #616161; font-weight: 600; }
     .teams-fact-v { color: #242424; word-break: break-word; }
 
-    /* Mimari Özeti Sekmesi */
+    /* Architecture */
     .arch-banner {
       background: linear-gradient(120deg, #0B1F3A 0%, #103A70 100%);
       color: #FFFFFF;
@@ -2253,19 +2294,6 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     }
 
     /* Modal */
-    .modal-backdrop {
-      position: fixed;
-      inset: 0;
-      background: rgba(15, 23, 42, 0.55);
-      display: none;
-      align-items: center;
-      justify-content: center;
-      padding: 20px;
-      z-index: 1000;
-    }
-
-    .modal-backdrop.open { display: flex; }
-
     .modal-card {
       background: #FFFFFF;
       border-radius: var(--radius-lg);
@@ -2385,8 +2413,158 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       font-size: 0.9rem;
     }
 
+    .skip-link {
+      position: absolute;
+      z-index: 3;
+      left: 16px;
+      top: 12px;
+      transform: translateY(-150%);
+      background: #fff;
+      color: var(--text-primary);
+      padding: 10px 16px;
+      border-radius: 8px;
+    }
+
+    .skip-link:focus { transform: none; }
+    :focus-visible { outline: 3px solid #2d76eb; outline-offset: 3px; }
+
+    .topbar {
+      background: #101d34;
+      box-shadow: none;
+    }
+
+    .topbar-inner, .tabbar, .main, .footer-inner { max-width: 1380px; }
+    .main { padding-top: 30px; }
+    .footer-inner { justify-content: flex-end; }
+
+    .workspace-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px 28px;
+      margin-bottom: 22px;
+    }
+
+    .workspace-header h2 {
+      margin: 0;
+      font-size: clamp(1.85rem, 4vw, 2.7rem);
+      line-height: 1.1;
+      letter-spacing: -0.048em;
+    }
+
+    .workspace-header p {
+      color: var(--text-secondary);
+      font-size: 0.94rem;
+      margin: 9px 0 0;
+    }
+
+    .workspace-action {
+      background: #1554ce;
+      color: #fff;
+      min-height: 42px;
+      padding-inline: 16px;
+    }
+
+    .workspace-action:hover { background: #103f9f; }
+    .workspace-action span { font-size: 1.3em; line-height: 1; }
+    .kpi-grid { gap: 14px; margin-bottom: 24px; }
+    .kpi-card { padding: 15px 18px; }
+    .kpi-card::before { display: none; }
+    .kpi-value { font-variant-numeric: tabular-nums; }
+    .workspace-grid { grid-template-columns: minmax(0, 1fr); }
+    .request-list-header { flex-wrap: wrap; }
+    .request-list-header .card-title { font-size: 1.18rem; }
+
+    .export-menu { position: relative; }
+    .export-menu summary { list-style: none; }
+    .export-menu summary::-webkit-details-marker { display: none; }
+    .export-menu summary::after { content: "▾"; margin-left: 4px; }
+
+    .export-options {
+      position: absolute;
+      inset: calc(100% + 6px) 0 auto auto;
+      min-width: 168px;
+      padding: 5px;
+      z-index: 2;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      box-shadow: var(--shadow-md);
+    }
+
+    .export-options a {
+      display: block;
+      border-radius: 5px;
+      padding: 9px 12px;
+      color: var(--text-primary);
+      font-size: 0.84rem;
+      text-decoration: none;
+    }
+
+    .export-options a:hover, .export-options a:focus-visible { background: var(--azure-50); }
+    .request-table td { overflow-wrap: anywhere; }
+    .request-table .req-code { white-space: nowrap; }
+    .justification-cell { max-width: 250px; }
+    .decision-cell { min-width: 165px; }
+    .request-table summary { cursor: pointer; color: var(--azure-800); }
+    .request-table details p { margin-block: 5px; }
+
+    .request-dialog, .decision-dialog {
+      width: min(560px, calc(100% - 32px));
+      max-height: calc(100dvh - 32px);
+      padding: 0;
+      color: var(--text-primary);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      box-shadow: 0 20px 65px rgba(7, 19, 36, 0.24);
+    }
+
+    .request-dialog::backdrop, .decision-dialog::backdrop { background: rgb(7 19 36 / 63%); }
+    .decision-dialog .modal-card { width: 100%; max-width: none; border: 0; box-shadow: none; }
+    .composer-actions { display: flex; justify-content: flex-end; gap: 8px; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.event-item { display: block; width: 100%; text-align: left; font: inherit; }
+
+    @media (max-width: 760px) {
+      .request-table thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+
+      .request-table tbody, .request-table tr { display: block; }
+      .request-table tbody tr { border-top: 1px solid var(--border); padding: 8px 0; }
+      .request-table tbody tr:first-child { border-top: 0; }
+      .request-table tbody td {
+        display: block;
+        border: 0;
+        min-width: 0;
+        max-width: none;
+        padding: 6px 16px;
+      }
+
+      .request-table td::before {
+        display: block;
+        content: attr(data-label);
+        color: var(--text-muted);
+        font-size: 0.71rem;
+        font-weight: 700;
+        margin-bottom: 2px;
+      }
+
+      .request-table td:last-child:not(:has(button)) { padding-bottom: 0; }
+      .request-table td[data-label="Actions"]:not(:has(button)) { display: none; }
+      .search-form { width: 100%; }
+      .search-form .search-input { flex: 1; min-width: 0; }
+      .topbar-inner { gap: 12px; }
+      .user-email { overflow-wrap: anywhere; }
+    }
+
     @media (max-width: 1120px) {
-      .workspace-grid,
       .teams-grid {
         grid-template-columns: 1fr;
       }
@@ -2403,7 +2581,8 @@ PORTAL_HTML = r"""<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <!-- Üst Kurumsal Başlık -->
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <!-- Header -->
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand-group">
@@ -2432,39 +2611,37 @@ PORTAL_HTML = r"""<!DOCTYPE html>
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
               <path d="M12 2l3 6 6 .9-4.5 4.4 1 6.2L12 16.5 6.5 19.5l1-6.2L3 8.9 9 8z"/>
             </svg>
-            Yetkili
+            Approver
           </span>
         {% else %}
-          <span class="role-badge user">Kullanıcı</span>
+          <span class="role-badge user">Requester</span>
         {% endif %}
       </div>
     </div>
   </header>
 
-  <!-- Sekme Çubuğu -->
-  <nav class="tabbar-wrap" aria-label="Portal Sekmeleri">
+  <!-- Navigation -->
+  <nav class="tabbar-wrap" aria-label="Portal navigation">
     <div class="tabbar">
       <a href="{{ url_for('index', tab='requests') }}" class="tab-link {% if active_tab == 'requests' %}active{% endif %}">
-        Talep &amp; Onay Yönetimi
-        <span class="tab-count">{{ kpi.total }}</span>
+        Requests
       </a>
       {% if user.is_approver %}
         <a href="{{ url_for('index', tab='teams') }}" class="tab-link {% if active_tab == 'teams' %}active{% endif %}">
-          Teams Adaptive Card &amp; Olay Günlüğü
-          <span class="tab-count">{{ events|length }}</span>
+          Teams activity
         </a>
         <a href="{{ url_for('index', tab='architecture') }}" class="tab-link {% if active_tab == 'architecture' %}active{% endif %}">
-          Azure &amp; Microsoft Mimari Özeti
+          Architecture
         </a>
       {% endif %}
     </div>
   </nav>
 
-  <!-- Ana İçerik -->
-  <main class="main">
+  <!-- Main content -->
+  <main class="main" id="main-content">
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% if messages %}
-        <div class="flash-stack">
+        <div class="flash-stack" role="status">
           {% for category, msg in messages %}
             <div class="flash {{ category }}">{{ msg }}</div>
           {% endfor %}
@@ -2473,59 +2650,61 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     {% endwith %}
 
     {% if active_tab == 'requests' %}
-      <!-- 4 KPI Kartı -->
-      <section class="kpi-grid" aria-label="Talep Özeti">
+      <section class="workspace-header" aria-labelledby="workspace-title">
+        <div>
+          <h2 id="workspace-title">{{ 'Access requests' if user.is_approver else 'My access requests' }}</h2>
+          <p>{{ 'Review requests and manage decisions across your organization.' if user.is_approver
+                 else 'Request access to cloud resources and track your approvals.' }}</p>
+        </div>
+        <button class="btn workspace-action" type="button" id="new-request-button">
+          <span aria-hidden="true">+</span> New request
+        </button>
+      </section>
+
+      <!-- Request summary -->
+      <section class="kpi-grid" aria-label="Request summary">
         <div class="kpi-card">
           <div class="kpi-head">
-            <span class="kpi-label">Toplam Talep</span>
+            <span class="kpi-label">Total requests</span>
             <span class="kpi-icon">Σ</span>
           </div>
           <div class="kpi-value">{{ kpi.total }}</div>
-          <div class="kpi-sub">Kayıtlı tüm erişim &amp; destek talepleri</div>
         </div>
         <div class="kpi-card pending">
           <div class="kpi-head">
-            <span class="kpi-label">Bekleyen</span>
+            <span class="kpi-label">Pending</span>
             <span class="kpi-icon">◷</span>
           </div>
           <div class="kpi-value">{{ kpi.pending }}</div>
-          <div class="kpi-sub">Yönetici onayı bekleyen işlemler</div>
         </div>
         <div class="kpi-card approved">
           <div class="kpi-head">
-            <span class="kpi-label">Onaylanan</span>
+            <span class="kpi-label">Approved</span>
             <span class="kpi-icon">✓</span>
           </div>
           <div class="kpi-value">{{ kpi.approved }}</div>
-          <div class="kpi-sub">Yetkilendirmesi onaylanmış kayıtlar</div>
         </div>
         <div class="kpi-card rejected">
           <div class="kpi-head">
-            <span class="kpi-label">Reddedilen</span>
+            <span class="kpi-label">Rejected</span>
             <span class="kpi-icon">✕</span>
           </div>
           <div class="kpi-value">{{ kpi.rejected }}</div>
-          <div class="kpi-sub">Gerekçeli olarak reddedilen talepler</div>
         </div>
       </section>
 
-      <!-- Form ve Talep Tablosu Grid -->
-      <section class="workspace-grid">
-        <!-- Yeni Erişim Talebi Formu -->
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">Yeni Erişim Talebi</h2>
-              <p class="card-subtitle">Talep oluşturulduğunda otomatik Teams Adaptive Card v1.4 üretilir</p>
-            </div>
-          </div>
-          <div class="card-body">
+      <dialog class="request-dialog" id="request-dialog" aria-labelledby="composer-title">
+        <div class="card-header">
+          <h2 class="card-title" id="composer-title">New access request</h2>
+          <button type="button" class="modal-close" aria-label="Close" data-close-composer>×</button>
+        </div>
+        <div class="card-body">
             <form method="POST" action="{{ url_for('create_request') }}">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
 
               <div class="form-group">
-                <label for="target_system">Hedef Sistem / Bulut Kaynağı</label>
-                <select id="target_system" name="target_system" required>
+                <label for="target_system">Target system</label>
+                <select id="target_system" name="target_system" required autofocus>
                   {% for sys_opt in target_systems %}
                     <option value="{{ sys_opt }}">{{ sys_opt }}</option>
                   {% endfor %}
@@ -2533,20 +2712,21 @@ PORTAL_HTML = r"""<!DOCTYPE html>
               </div>
 
               <div class="form-group">
-                <label for="resource_detail">Kaynak / Abonelik / Entra ID Grubu</label>
+                <label for="resource_detail">Resource, subscription, or Entra ID group</label>
                 <input
                   id="resource_detail"
                   name="resource_detail"
                   type="text"
+                  minlength="2"
                   maxlength="180"
-                  placeholder="Örn: sub-prod-emea / SG-Cloud-Platform"
+                  placeholder="e.g. sub-prod-emea / SG-Cloud-Platform"
                   required
                 />
               </div>
 
               <div class="form-row-2">
                 <div class="form-group">
-                  <label for="access_level">Erişim Seviyesi</label>
+                  <label for="access_level">Access role</label>
                   <select id="access_level" name="access_level" required>
                     {% for lvl in access_levels %}
                       <option value="{{ lvl }}">{{ lvl }}</option>
@@ -2554,7 +2734,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                   </select>
                 </div>
                 <div class="form-group">
-                  <label for="duration">Geçerlilik Süresi</label>
+                  <label for="duration">Duration</label>
                   <select id="duration" name="duration" required>
                     {% for dur in durations %}
                       <option value="{{ dur }}">{{ dur }}</option>
@@ -2564,7 +2744,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
               </div>
 
               <div class="form-group">
-                <label for="priority">Öncelik Seviyesi</label>
+                <label for="priority">Priority</label>
                 <select id="priority" name="priority" required>
                   {% for pri in priorities %}
                     <option value="{{ pri }}">{{ pri }}</option>
@@ -2573,51 +2753,51 @@ PORTAL_HTML = r"""<!DOCTYPE html>
               </div>
 
               <div class="form-group">
-                <label for="justification">İş Gerekçesi &amp; Kapsam</label>
+                <label for="justification">Business justification</label>
                 <textarea
                   id="justification"
                   name="justification"
+                  minlength="10"
                   maxlength="1000"
-                  placeholder="Erişimin neden gerekli olduğunu, etki alanını ve ilgili iş/ticket numarasını açıklayın..."
+                  placeholder="Explain why access is needed and include a ticket reference if available."
                   required
                 ></textarea>
               </div>
 
-              <button type="submit" class="btn btn-primary">
-                Erişim Talebi Oluştur
-              </button>
-            </form>
-          </div>
-        </div>
-
-        <!-- Talep Tablosu -->
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">Erişim &amp; Destek Talepleri</h2>
-              <p class="card-subtitle">
-                {% if user.is_approver %}
-                  Kurum geneli tüm talepleri görüntüleyebilir, onaylayabilir veya gerekçeli reddedebilirsiniz.
-                {% else %}
-                  Yalnızca kendi adınıza açılmış erişim talepleri listelenmektedir.
-                {% endif %}
-              </p>
-            </div>
-          </div>
-
-          {% if user.is_approver %}
-            <div class="filter-bar">
-              <span>Audit Export · Tüm talepler</span>
-              <div class="filter-pills">
-                <a class="btn btn-secondary" href="{{ url_for('audit_export', export_format='csv') }}">CSV indir</a>
-                <a class="btn btn-secondary" href="{{ url_for('audit_export', export_format='json') }}">JSON indir</a>
+              <div class="composer-actions">
+                <button type="button" class="btn btn-secondary" data-close-composer>Cancel</button>
+                <button type="submit" class="btn workspace-action">Submit request</button>
               </div>
-            </div>
-          {% endif %}
+            </form>
+        </div>
+      </dialog>
+      <script>
+        const composer = document.getElementById("request-dialog");
+        document.getElementById("new-request-button").addEventListener("click", () => composer.showModal());
+        composer.querySelectorAll("[data-close-composer]").forEach((button) => {
+          button.addEventListener("click", () => composer.close());
+        });
+        {% if compose %}composer.showModal();{% endif %}
+      </script>
+
+      <section class="workspace-grid" aria-labelledby="request-list-title">
+        <div class="card">
+          <div class="card-header request-list-header">
+            <h2 class="card-title" id="request-list-title">{{ 'Request queue' if user.is_approver else 'Request history' }}</h2>
+            {% if user.is_approver %}
+              <details class="export-menu">
+                <summary class="btn btn-secondary">Export audit data</summary>
+                <div class="export-options" aria-label="Download all requests">
+                  <a href="{{ url_for('audit_export', export_format='csv') }}">Download CSV</a>
+                  <a href="{{ url_for('audit_export', export_format='json') }}">Download JSON</a>
+                </div>
+              </details>
+            {% endif %}
+          </div>
 
           <div class="filter-bar">
             <div class="filter-pills">
-              {% for st in ['Tümü', 'Bekleyen', 'Onaylanan', 'Reddedilen'] %}
+              {% for st in ['All', 'Pending', 'Approved', 'Rejected'] %}
                 <a
                   href="{{ url_for('index', tab='requests', status=st, q=search_query) }}"
                   class="pill {% if status_filter == st %}active{% endif %}"
@@ -2632,83 +2812,84 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                 type="text"
                 name="q"
                 value="{{ search_query }}"
-                placeholder="Kod, kullanıcı veya kaynak ara..."
+                aria-label="Search requests"
+                placeholder="Search requests"
               />
-              <button type="submit" class="btn btn-secondary" style="padding: 6px 12px; font-size: 0.8rem;">Ara</button>
+              <button type="submit" class="btn btn-secondary" style="padding: 6px 12px; font-size: 0.8rem;">Search</button>
             </form>
           </div>
 
-          <div class="table-wrap">
+          <div class="table-wrap request-table">
             {% if requests_list %}
-              <table>
+              <table aria-label="Access requests">
                 <thead>
                   <tr>
-                    <th>Talep</th>
-                    <th>Talep Eden</th>
-                    <th>Hedef Kaynak &amp; Yetki</th>
-                    <th>İş Gerekçesi</th>
-                    <th>Durum &amp; Karar Detayı</th>
+                    <th scope="col">Request</th>
+                    <th scope="col">Requester</th>
+                    <th scope="col">Resource and access</th>
+                    <th scope="col">Business justification</th>
+                    <th scope="col">Decision</th>
                     {% if user.is_approver %}
-                      <th>İşlemler</th>
+                      <th scope="col">Actions</th>
                     {% endif %}
                   </tr>
                 </thead>
                 <tbody>
                   {% for r in requests_list %}
                     <tr>
-                      <td>
+                      <td data-label="Request">
                         <span class="req-code">{{ r.request_code }}</span>
                         <span class="sub-text mono">{{ r.created_at }}</span>
                       </td>
-                      <td>
+                      <td data-label="Requester">
                         <strong>{{ r.requester_email }}</strong>
-                        {% if r.priority == 'Acil (SLA)' %}
-                          <span class="priority-tag acil">{{ r.priority }}</span>
-                        {% elif r.priority == 'Yüksek' %}
-                          <span class="priority-tag yuksek">{{ r.priority }}</span>
+                        {% if r.priority == 'Urgent' %}
+                          <span class="priority-tag urgent">{{ r.priority }}</span>
+                        {% elif r.priority == 'High' %}
+                          <span class="priority-tag high">{{ r.priority }}</span>
                         {% else %}
                           <span class="priority-tag">{{ r.priority }}</span>
                         {% endif %}
                       </td>
-                      <td>
+                      <td data-label="Resource and access">
                         <strong>{{ r.target_system }}</strong>
                         <span class="sub-text mono">{{ r.resource_detail }}</span>
                         <span class="sub-text">{{ r.access_level }} · {{ r.duration }}</span>
                         <details class="sub-text">
-                          <summary>Azure RBAC / PIM Güvenlik ve Süre Notu</summary>
+                          <summary>RBAC / PIM guidance</summary>
                           <p>{{ r.security_note }} {{ r.duration_note }}</p>
                         </details>
                         {% if r.estimated_end_utc %}
-                          <span class="sub-text">Tahmini bitiş · {{ r.estimated_end_utc }}</span>
+                          <span class="sub-text">Estimated expiry · {{ r.estimated_end_utc }}</span>
                         {% endif %}
                       </td>
-                      <td style="max-width: 260px;">
+                      <td data-label="Business justification" class="justification-cell">
                         {{ r.justification }}
                       </td>
-                      <td style="min-width: 240px;">
-                        {% if r.status == 'Bekleyen' %}
-                          <span class="status-badge status-pending"><span class="status-dot"></span>Bekleyen</span>
-                        {% elif r.status == 'Onaylanan' %}
-                          <span class="status-badge status-approved"><span class="status-dot"></span>Onaylanan</span>
+                      <td data-label="Decision" class="decision-cell">
+                        {% if r.status == 'Pending' %}
+                          <span class="status-badge status-pending"><span class="status-dot"></span>Pending</span>
+                        {% elif r.status == 'Approved' %}
+                          <span class="status-badge status-approved"><span class="status-dot"></span>Approved</span>
                           <div class="decision-box approved">
-                            <div><strong>Onaylayan:</strong> {{ r.decision_by }}</div>
+                            <div><strong>Approved by:</strong> {{ r.decision_by }}</div>
                             {% if r.decision_note %}
-                              <div><strong>Not:</strong> {{ r.decision_note }}</div>
+                              <div><strong>Note:</strong> {{ r.decision_note }}</div>
                             {% endif %}
                             <div class="mono" style="margin-top:2px; opacity:0.8;">{{ r.decision_at }}</div>
                           </div>
                         {% else %}
-                          <span class="status-badge status-rejected"><span class="status-dot"></span>Reddedilen</span>
+                          <span class="status-badge status-rejected"><span class="status-dot"></span>Rejected</span>
                           <div class="decision-box rejected">
-                            <div><strong>Reddeden:</strong> {{ r.decision_by }}</div>
-                            <div><strong>Red Sebebi:</strong> {{ r.rejection_reason }}</div>
+                            <div><strong>Rejected by:</strong> {{ r.decision_by }}</div>
+                            <div><strong>Rejection reason:</strong> {{ r.rejection_reason }}</div>
                             <div class="mono" style="margin-top:2px; opacity:0.8;">{{ r.decision_at }}</div>
                           </div>
                         {% endif %}
                       </td>
                       {% if user.is_approver %}
-                        <td>
-                          {% if r.status == 'Bekleyen' %}
+                        <td data-label="Actions">
+                          {% if r.status == 'Pending' %}
                             <div class="action-stack">
                               <button
                                 type="button"
@@ -2718,7 +2899,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                                 data-requester="{{ r.requester_email }}"
                                 data-resource="{{ r.resource_detail }}"
                                 onclick="openApproveModal(this)"
-                              >Onayla</button>
+                              >Approve</button>
                               <button
                                 type="button"
                                 class="btn btn-reject"
@@ -2727,10 +2908,8 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                                 data-requester="{{ r.requester_email }}"
                                 data-resource="{{ r.resource_detail }}"
                                 onclick="openRejectModal(this)"
-                              >Reddet</button>
+                              >Reject</button>
                             </div>
-                          {% else %}
-                            <span class="sub-text">Karar tamamlandı</span>
                           {% endif %}
                         </td>
                       {% endif %}
@@ -2740,7 +2919,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
               </table>
             {% else %}
               <div class="empty-state">
-                Seçili filtreye uygun erişim talebi bulunamadı.
+                {{ 'No requests match the current filters.' if status_filter != 'All' or search_query else 'No requests yet.' }}
               </div>
             {% endif %}
           </div>
@@ -2748,52 +2927,52 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       </section>
 
     {% elif active_tab == 'teams' and user.is_approver %}
-      <!-- Teams Adaptive Card & Olay Günlüğü Sekmesi -->
+      <!-- Teams activity -->
       <section class="teams-grid">
         <div class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Olay Günlüğü · {{ arch.db_engine }}</h2>
-              <p class="card-subtitle">Her talep, onay ve ret işlemi Adaptive Card v1.4 üretir</p>
+              <h2 class="card-title">Event log · {{ arch.db_engine }}</h2>
+              <p class="card-subtitle">Submission and decision events with Teams delivery status.</p>
             </div>
           </div>
           <div class="event-list" id="event-list">
             {% if events %}
               {% for ev in events %}
-                <div
+                <button type="button"
                   class="event-item {% if loop.first %}selected{% endif %}"
                   data-event-index="{{ loop.index0 }}"
                   onclick="selectEvent({{ loop.index0 }})"
                 >
                   <div class="event-top">
                     <div>
-                      {% if ev.event_type == 'TALEP_OLUSTURULDU' %}
-                        <span class="event-badge create">Yeni Talep</span>
-                      {% elif ev.event_type == 'TALEP_ONAYLANDI' %}
-                        <span class="event-badge approve">Onay</span>
+                      {% if ev.event_type == 'REQUEST_CREATED' %}
+                        <span class="event-badge create">Submitted</span>
+                      {% elif ev.event_type == 'REQUEST_APPROVED' %}
+                        <span class="event-badge approve">Approved</span>
                       {% else %}
-                        <span class="event-badge reject">Ret</span>
+                        <span class="event-badge reject">Rejected</span>
                       {% endif %}
                       <span class="req-code" style="margin-left: 6px;">{{ ev.request_code }}</span>
                     </div>
-                    {% if 'Gönderildi' in ev.webhook_status %}
+                    {% if 'Delivered' in ev.webhook_status %}
                       <span class="webhook-pill sent">{{ ev.webhook_status }}</span>
-                    {% elif 'Hata' in ev.webhook_status %}
+                    {% elif 'Error' in ev.webhook_status %}
                       <span class="webhook-pill err">{{ ev.webhook_status }}</span>
                     {% else %}
                       <span class="webhook-pill ready">{{ ev.webhook_status }}</span>
                     {% endif %}
                   </div>
                   <div style="font-size: 0.8rem; color: var(--text-secondary);">
-                    <strong>İşlem Yapan:</strong> {{ ev.actor_email }}
+                    <strong>Actor:</strong> {{ ev.actor_email }}
                   </div>
                   <div class="mono" style="font-size: 0.72rem; color: var(--text-muted); margin-top: 3px;">
                     {{ ev.created_at }}
                   </div>
-                </div>
+                </button>
               {% endfor %}
             {% else %}
-              <div class="empty-state">Henüz kaydedilmiş bir olay bulunmuyor.</div>
+              <div class="empty-state">No events have been recorded.</div>
             {% endif %}
           </div>
         </div>
@@ -2801,39 +2980,39 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         <div class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title" id="inspector-title">Microsoft Teams Adaptive Card v1.4 Şeması</h2>
-              <p class="card-subtitle" id="inspector-subtitle">Soldaki olaylardan birini seçerek JSON yükünü ve gönderim durumunu inceleyin</p>
+              <h2 class="card-title" id="inspector-title">Adaptive Card inspector</h2>
+              <p class="card-subtitle" id="inspector-subtitle">Select an event to inspect its payload and delivery status.</p>
             </div>
             <div style="display:flex; gap:8px; align-items:center;">
-              <button type="button" id="copy-json-btn" class="btn btn-secondary" onclick="copyAdaptiveJson()" style="padding:6px 12px; font-size:0.78rem;">
-                JSON Kopyala
+              <button type="button" id="copy-json-btn" {% if not events %}disabled{% endif %} class="btn btn-secondary" onclick="copyAdaptiveJson()" style="padding:6px 12px; font-size:0.78rem;">
+                Copy JSON
               </button>
               <form id="replay-form" method="POST" action="" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-                <button type="submit" class="btn btn-secondary" style="padding:6px 12px; font-size:0.78rem;">
-                  Webhook Test / Yeniden Gönder
+                <button type="submit" {% if not events %}disabled{% endif %} class="btn btn-secondary" style="padding:6px 12px; font-size:0.78rem;">
+                  Replay webhook
                 </button>
               </form>
             </div>
           </div>
           <div class="card-body">
             <div id="webhook-status-banner" style="padding: 10px 14px; border-radius: 8px; background: var(--azure-50); border: 1px solid #BFDBFE; font-size: 0.82rem; margin-bottom: 16px; color: #1E3A8A;">
-              Webhook Durumu yükleniyor...
+              Select an event to view its delivery status.
             </div>
 
-            <!-- Teams Görsel Kart Önizlemesi -->
+            <!-- Teams card preview -->
             <div style="margin-bottom: 16px;">
               <div style="font-size: 0.76rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 8px;">
-                Microsoft Teams Kanal Kartı Önizlemesi
+                Teams message preview
               </div>
               <div class="teams-preview-shell">
                 <div class="teams-card-mock" id="teams-visual-preview"></div>
               </div>
             </div>
 
-            <!-- Ham Adaptive Card v1.4 JSON -->
+            <!-- Adaptive Card payload -->
             <div style="font-size: 0.76rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 8px;">
-              Üretilen Adaptive Card v1.4 JSON Payload
+              Adaptive Card v1.4 JSON
             </div>
             <pre class="json-viewer" id="adaptive-json-viewer"></pre>
           </div>
@@ -2853,24 +3032,24 @@ PORTAL_HTML = r"""<!DOCTYPE html>
           });
 
           document.getElementById("inspector-title").textContent =
-            ev.request_code + " · Adaptive Card v1.4 (" + ev.event_type + ")";
+            ev.request_code + " · Adaptive Card v1.4 (" + ev.event_label + ")";
           document.getElementById("inspector-subtitle").textContent =
-            "Kayıt #" + ev.id + " · " + ev.created_at + " · " + ev.actor_email;
+            "Event #" + ev.id + " · " + ev.created_at + " · " + ev.actor_email;
 
           const banner = document.getElementById("webhook-status-banner");
-          banner.textContent = "Webhook Durumu: " + ev.webhook_status + " — " + ev.webhook_detail;
+          banner.textContent = "Delivery status: " + ev.webhook_status + " — " + ev.webhook_detail;
 
           document.getElementById("replay-form").action = REPLAY_BASE + ev.id + "/replay";
 
           const viewer = document.getElementById("adaptive-json-viewer");
           viewer.textContent = ev.adaptive_card_json;
 
-          // Teams görsel önizleme (XSS güvenli DOM üretimi)
+          // Render the card preview with text nodes.
           const preview = document.getElementById("teams-visual-preview");
           preview.innerHTML = "";
-          if (ev.event_type === "TALEP_ONAYLANDI") {
+          if (ev.event_type === "REQUEST_APPROVED") {
             preview.style.borderLeftColor = "#10B981";
-          } else if (ev.event_type === "TALEP_REDDEDILDI") {
+          } else if (ev.event_type === "REQUEST_REJECTED") {
             preview.style.borderLeftColor = "#EF4444";
           } else {
             preview.style.borderLeftColor = "#0078D4";
@@ -2917,7 +3096,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
               preview.appendChild(j);
             }
           } catch (e) {
-            preview.textContent = "Önizleme oluşturulamadı.";
+            preview.textContent = "Preview unavailable.";
           }
         }
 
@@ -2928,7 +3107,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
           const markCopied = () => {
             if (!btn) return;
             const prev = btn.textContent;
-            btn.textContent = "Kopyalandı ✓";
+            btn.textContent = "Copied ✓";
             setTimeout(() => { btn.textContent = prev; }, 1800);
           };
           if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -2950,16 +3129,16 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       </script>
 
     {% elif active_tab == 'architecture' and user.is_approver %}
-      <!-- Azure & Microsoft Mimari Özeti Sekmesi -->
+      <!-- Azure & Microsoft Architecture -->
       <section class="arch-banner">
         <div>
-          <h2 style="margin: 0 0 6px; font-size: 1.12rem;">Düşük Maliyetli &amp; Kredi Dostu Azure Kurumsal Mimarisi</h2>
+          <h2 style="margin: 0 0 6px; font-size: 1.12rem;">Azure architecture</h2>
           <p style="margin: 0; font-size: 0.85rem; color: #CBD5E1; max-width: 680px;">
-            Linux App Service üzerinde Python 3.11 ve Gunicorn çalışır. Portal, Azure SQL Database veya
-            yerel SQLite ile Microsoft Entra ID ve Teams entegrasyonunu aynı uygulama üzerinden sunar.
+            The portal runs on Linux App Service with Gunicorn, Microsoft Entra ID, and Teams.
+            It supports Azure SQL Database and SQLite.
           </p>
         </div>
-        <div class="arch-flow" aria-label="Mimari Akışı">
+        <div class="arch-flow" aria-label="Architecture flow">
           <span class="flow-node">Microsoft Entra ID</span>
           <span class="flow-arrow">→</span>
           <span class="flow-node">App Service (Gunicorn)</span>
@@ -2975,39 +3154,35 @@ PORTAL_HTML = r"""<!DOCTYPE html>
           <div class="arch-card-top">
             <h3>1. Microsoft Entra ID (Easy Auth)</h3>
             {% if arch.easy_auth_active %}
-              <span class="status-badge status-approved"><span class="status-dot"></span>Aktif</span>
+              <span class="status-badge status-approved"><span class="status-dot"></span>Active</span>
             {% else %}
-              <span class="status-badge status-pending"><span class="status-dot"></span>Yerel Mod</span>
+              <span class="status-badge status-pending"><span class="status-dot"></span>Local session</span>
             {% endif %}
           </div>
           <p>
-            Kimlik doğrulama uygulama koduna yük bindirmeden Azure App Service platform katmanında yönetilir;
-            kullanıcı kimliği <code class="mono">X-MS-CLIENT-PRINCIPAL-NAME</code> üzerinden okunur.
+            Azure App Service handles authentication and passes the authenticated identity
+            through <code class="mono">X-MS-CLIENT-PRINCIPAL-NAME</code>.
           </p>
           <ul class="arch-meta-list">
-            <li><span>Yetkili Liste (<code class="mono">APPROVER_EMAILS</code>)</span><strong>{{ arch.approver_count }} kişi</strong></li>
-            <li><span>Çıkış Uç Noktası</span><strong class="mono">/.auth/logout</strong></li>
-            <li><span>RBAC Zorlaması</span><strong>UI + Sunucu (@approver_required)</strong></li>
+            <li><span>Approver allowlist (<code class="mono">APPROVER_EMAILS</code>)</span><strong>{{ arch.approver_count }} configured</strong></li>
+            <li><span>Sign-out endpoint</span><strong class="mono">/.auth/logout</strong></li>
+            <li><span>Role enforcement</span><strong>Server-side approver checks</strong></li>
           </ul>
         </div>
 
         <div class="arch-card">
           <div class="arch-card-top">
-            <h3>2. Microsoft Graph API Hazırlığı</h3>
-            {% if arch.graph_configured %}
-              <span class="status-badge status-approved"><span class="status-dot"></span>Bağlı</span>
-            {% else %}
-              <span class="status-badge status-pending"><span class="status-dot"></span>Hazır Mod</span>
-            {% endif %}
+            <h3>2. Access provisioning</h3>
+            <span class="status-badge status-pending"><span class="status-dot"></span>Manual</span>
           </div>
           <p>
-            Onaylanan taleplerin otomatik Entra ID güvenlik grubu üyeliğine veya PIM rol atamasına
-            dönüştürülmesi için <code class="mono">GRAPH_TENANT_ID</code> ve <code class="mono">GRAPH_CLIENT_ID</code> bağlantısına hazırdır.
+            Approvals are recorded in the portal. Automatic group membership and PIM provisioning
+            require a separate integration.
           </p>
           <ul class="arch-meta-list">
-            <li><span>Hedef İşlem</span><strong class="mono">POST /groups/{id}/members</strong></li>
-            <li><span>Ek SDK Bağımlılığı</span><strong>Yok (Stdlib / Managed ID)</strong></li>
-            <li><span>Maliyet Etkisi</span><strong>$0 / Kredi Tüketmez</strong></li>
+            <li><span>Example endpoint</span><strong class="mono">POST /groups/{id}/members</strong></li>
+            <li><span>SDK dependencies</span><strong>None</strong></li>
+            <li><span>Provisioning</span><strong>Manual</strong></li>
           </ul>
         </div>
 
@@ -3015,81 +3190,81 @@ PORTAL_HTML = r"""<!DOCTYPE html>
           <div class="arch-card-top">
             <h3>3. Azure Key Vault &amp; App Settings</h3>
             {% if arch.key_vault_configured or arch.custom_secret_configured %}
-              <span class="status-badge status-approved"><span class="status-dot"></span>Güvenli</span>
+              <span class="status-badge status-approved"><span class="status-dot"></span>Configured</span>
             {% else %}
-              <span class="status-badge status-pending"><span class="status-dot"></span>Hazır Mod</span>
+              <span class="status-badge status-pending"><span class="status-dot"></span>Log only</span>
             {% endif %}
           </div>
           <p>
-            Kod içinde hiçbir parola veya gizli anahtar tutulmaz. Tüm webhook, onaylayıcı ve oturum anahtarları
-            App Settings / <code class="mono">@Microsoft.KeyVault(...)</code> referanslarıyla enjekte edilir.
+            Runtime configuration is supplied through App Service settings. Secret values can use
+            <code class="mono">@Microsoft.KeyVault(...)</code> references.
           </p>
           <ul class="arch-meta-list">
             <li><span>CSRF &amp; Session</span><strong>HttpOnly + SameSite=Lax</strong></li>
-            <li><span>SQL Enjeksiyon Koruması</span><strong>Parametreli Sorgular</strong></li>
-            <li><span>Key Vault Referansı</span><strong>{{ 'Algılandı' if arch.key_vault_configured else 'Hazır' }}</strong></li>
+            <li><span>Query safety</span><strong>Parameterized queries</strong></li>
+            <li><span>Key Vault reference</span><strong>{{ 'Configured' if arch.key_vault_configured else 'Pending setup' }}</strong></li>
           </ul>
         </div>
 
         <div class="arch-card">
           <div class="arch-card-top">
-            <h3>4. /health İzleme &amp; App Insights</h3>
-            <span class="status-badge status-approved"><span class="status-dot"></span>Çalışıyor</span>
+            <h3>4. Health checks and Application Insights</h3>
+            <span class="status-badge status-approved"><span class="status-dot"></span>Available</span>
           </div>
           <p>
-            Azure App Service Health Check ve standart çıktı JSON/yapılandırılmış loglama ile sıfır ek
-            maliyetli izlenebilirlik sağlar. İstenirse temel Application Insights bağlantısı eklenebilir.
+            App Service can probe the JSON health endpoint. Application Insights can be configured
+            for additional telemetry.
           </p>
           <ul class="arch-meta-list">
-            <li><span>Sağlık Ucu</span><strong class="mono">GET /health (JSON)</strong></li>
-            <li><span>App Insights</span><strong>{{ 'Yapılandırıldı' if arch.app_insights_configured else 'Hazır Mod' }}</strong></li>
-            <li><span>Çalışma Süresi</span><strong>{{ arch.uptime_sec }} sn</strong></li>
+            <li><span>Health endpoint</span><strong class="mono">GET /health (JSON)</strong></li>
+            <li><span>App Insights</span><strong>{{ 'Configured' if arch.app_insights_configured else 'Not configured' }}</strong></li>
+            <li><span>Uptime</span><strong>{{ arch.uptime_sec }} s</strong></li>
           </ul>
           <button type="button" class="btn btn-secondary" onclick="runLiveHealthCheck()" style="margin-top:4px;">
-            Canlı /health Kontrolü Çalıştır
+            Run health check
           </button>
           <pre id="live-health-output" class="json-viewer" style="display:none; max-height:200px; font-size:0.74rem;"></pre>
         </div>
 
         <div class="arch-card">
           <div class="arch-card-top">
-            <h3>5. FinOps &amp; Maliyet Koruma</h3>
+            <h3>5. FinOps &amp; cost controls</h3>
             <span class="status-badge status-approved"><span class="status-dot"></span>{{ arch.db_engine }}</span>
           </div>
           <ul class="arch-meta-list">
-            <li><span>Azure SQL Free Offer</span><strong>$0 · aylık kota içinde</strong></li>
-            <li><span>Azure SQL Basic 5 DTU</span><strong>~$1.65 / 10 gün</strong></li>
-            <li><span>Linux App Service B1</span><strong>~$4.30 / 10 gün</strong></li>
-            <li><span>10 günlük altyapı tahmini</span><strong>Free Offer ile ~$4.30 · Basic ile ~$5.95</strong></li>
-            <li><span>Yerel geliştirme</span><strong>SQLite (portal.db) · ek veritabanı ücreti $0</strong></li>
+            <li><span>Azure SQL Free Offer</span><strong>$0 within the monthly allowance</strong></li>
+            <li><span>Azure SQL Basic 5 DTU</span><strong>~$1.65 / 10 days</strong></li>
+            <li><span>Linux App Service B1</span><strong>~$4.30 / 10 days</strong></li>
+            <li><span>Estimated 10-day total</span><strong>Free Offer ~$4.30 · Basic ~$5.95</strong></li>
+            <li><span>Local development</span><strong>SQLite (portal.db) · $0 database fee</strong></li>
           </ul>
           <p>
-            $200 Azure deneme kredisini korumak için Free Offer kotası dolduğunda ay sonuna kadar otomatik
-            duraklatmayı seçin veya sabit maliyetli Basic 5 DTU kullanın. Tahminler bölgeye göre değişebilir
-            ve ek hizmetleri kapsamaz.
+            To preserve the $200 Azure trial credit, choose automatic pause at the Free Offer limit
+            or use Basic 5 DTU for predictable pricing. Estimates vary by region
+            and exclude additional services.
           </p>
           {% if arch.db_engine == 'sqlite' %}
-            <p>Yerel veritabanı dosyası · {{ arch.db_size_kb }} KB</p>
+            <p>SQLite database size · {{ arch.db_size_kb }} KB</p>
           {% endif %}
         </div>
 
         <div class="arch-card">
           <div class="arch-card-top">
-            <h3>6. Teams Adaptive Card &amp; Çalışma Zamanı</h3>
+            <h3>6. Teams notifications and runtime</h3>
             {% if arch.webhook_configured %}
-              <span class="status-badge status-approved"><span class="status-dot"></span>Canlı Webhook</span>
+              <span class="status-badge status-approved"><span class="status-dot"></span>Webhook configured</span>
             {% else %}
-              <span class="status-badge status-pending"><span class="status-dot"></span>Hazır Mod</span>
+              <span class="status-badge status-pending"><span class="status-dot"></span>Log only</span>
             {% endif %}
           </div>
           <p>
-            Service Bus veya Logic Apps maliyeti olmadan, Python <code class="mono">urllib.request</code> ile
-            doğrudan Microsoft Teams Workflows / Webhook uç noktasına Adaptive Card v1.4 JSON iletir.
+            Send notifications directly through Python <code class="mono">urllib.request</code> ile
+            to a configured Microsoft Teams Workflows or webhook endpoint.
           </p>
           <ul class="arch-meta-list">
-            <li><span>Çalışma Ortamı</span><strong>Python {{ arch.python_version }} · Gunicorn</strong></li>
+            <li><span>Runtime</span><strong>Python {{ arch.python_version }} · Gunicorn</strong></li>
             <li><span>App Service</span><strong>{{ arch.azure_site_name }}</strong></li>
-            <li><span>SKU Hedefi</span><strong>{{ arch.azure_sku }}</strong></li>
+            <li><span>App Service tier</span><strong>{{ arch.azure_sku }}</strong></li>
           </ul>
         </div>
       </section>
@@ -3098,81 +3273,78 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         async function runLiveHealthCheck() {
           const box = document.getElementById("live-health-output");
           box.style.display = "block";
-          box.textContent = "Sorgulanıyor...";
+          box.textContent = "Checking...";
           try {
             const resp = await fetch("/health", { headers: { "Accept": "application/json" } });
             const data = await resp.json();
             box.textContent = JSON.stringify(data, null, 2);
           } catch (err) {
-            box.textContent = "Health check hatası: " + err;
+            box.textContent = "Health check failed: " + err;
           }
         }
       </script>
     {% endif %}
   </main>
 
-  <!-- Onay Modalı -->
-  <div class="modal-backdrop" id="approve-modal" role="dialog" aria-modal="true" aria-labelledby="approve-modal-title">
+  <!-- Approval dialog -->
+  <dialog class="decision-dialog" id="approve-modal" aria-labelledby="approve-modal-title">
     <div class="modal-card">
       <div class="modal-header">
-        <h3 id="approve-modal-title">Erişim Talebini Onayla</h3>
-        <button type="button" class="modal-close" onclick="closeModals()" aria-label="Kapat">×</button>
+        <h3 id="approve-modal-title">Approve request</h3>
+        <button type="button" class="modal-close" onclick="closeModals()" aria-label="Close">×</button>
       </div>
       <form id="approve-form" method="POST" action="">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
         <div class="modal-body">
           <p id="approve-summary" style="margin-top:0; font-size:0.86rem; color:var(--text-secondary);"></p>
           <div class="form-group" style="margin-bottom:0;">
-            <label for="decision_note">Onay Notu (Opsiyonel)</label>
-            <textarea id="decision_note" name="decision_note" maxlength="500" placeholder="Örn: PIM üzerinden geçici erişim onaylandı."></textarea>
+            <label for="decision_note">Decision note (optional)</label>
+            <textarea id="decision_note" name="decision_note" maxlength="500" placeholder="e.g. Approved temporary access through PIM."></textarea>
           </div>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" onclick="closeModals()">Vazgeç</button>
-          <button type="submit" class="btn btn-approve" style="padding:8px 16px; font-size:0.85rem;">Onayı Tamamla</button>
+          <button type="button" class="btn btn-secondary" onclick="closeModals()">Cancel</button>
+          <button type="submit" class="btn btn-approve" style="padding:8px 16px; font-size:0.85rem;">Confirm approval</button>
         </div>
       </form>
     </div>
-  </div>
+  </dialog>
 
-  <!-- Red Modalı -->
-  <div class="modal-backdrop" id="reject-modal" role="dialog" aria-modal="true" aria-labelledby="reject-modal-title">
+  <!-- Rejection dialog -->
+  <dialog class="decision-dialog" id="reject-modal" aria-labelledby="reject-modal-title">
     <div class="modal-card">
       <div class="modal-header">
-        <h3 id="reject-modal-title">Erişim Talebini Reddet</h3>
-        <button type="button" class="modal-close" onclick="closeModals()" aria-label="Kapat">×</button>
+        <h3 id="reject-modal-title">Reject request</h3>
+        <button type="button" class="modal-close" onclick="closeModals()" aria-label="Close">×</button>
       </div>
       <form id="reject-form" method="POST" action="">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
         <div class="modal-body">
           <p id="reject-summary" style="margin-top:0; font-size:0.86rem; color:var(--text-secondary);"></p>
           <div class="chip-row">
-            <button type="button" class="reason-chip" onclick="setRejectReason('En az yetki (Least Privilege) ilkesine aykırı; daha düşük rol veya JIT süresi talep ediniz.')">En az yetki ilkesi</button>
-            <button type="button" class="reason-chip" onclick="setRejectReason('İş gerekçesi ve kapsam bilgisi yetersiz; lütfen ilgili proje/ticket kodunu ekleyiniz.')">Eksik iş gerekçesi</button>
-            <button type="button" class="reason-chip" onclick="setRejectReason('Üretim ortamı için birim yöneticisi ön onayı bulunmamaktadır.')">Yönetici onayı eksik</button>
+            <button type="button" class="reason-chip" onclick="setRejectReason('Request a less privileged role or a shorter JIT activation.')">Least privilege</button>
+            <button type="button" class="reason-chip" onclick="setRejectReason('Add a clear business justification, resource scope, and ticket reference.')">Insufficient justification</button>
+            <button type="button" class="reason-chip" onclick="setRejectReason('Manager approval is required for production access.')">Manager approval required</button>
           </div>
           <div class="form-group" style="margin-bottom:0;">
-            <label for="rejection_reason">Red Sebebi (Zorunlu)</label>
-            <textarea id="rejection_reason" name="rejection_reason" maxlength="600" placeholder="Reddetme gerekçesini açıkça yazınız..." required></textarea>
+            <label for="rejection_reason">Rejection reason (required)</label>
+            <textarea id="rejection_reason" name="rejection_reason" maxlength="600" placeholder="Explain why this request was rejected." required></textarea>
           </div>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" onclick="closeModals()">Vazgeç</button>
-          <button type="submit" class="btn btn-reject" style="padding:8px 16px; font-size:0.85rem;">Talebi Reddet</button>
+          <button type="button" class="btn btn-secondary" onclick="closeModals()">Cancel</button>
+          <button type="submit" class="btn btn-reject" style="padding:8px 16px; font-size:0.85rem;">Confirm rejection</button>
         </div>
       </form>
     </div>
-  </div>
+  </dialog>
 
-  <!-- Alt Bilgi (Footer) -->
+  <!-- Footer -->
   <footer class="footer">
     <div class="footer-inner">
-      <div>
-        Kurumsal Bulut Erişim Yönetimi · Azure SQL / SQLite &amp; Entra ID Easy Auth ile Kredi Dostu Mimari
-      </div>
       <div class="footer-right">
         <span class="version-tag">{{ footer_label }}</span>
-        <a href="/.auth/logout?post_logout_redirect_uri=/" class="btn-logout">Çıkış Yap</a>
+        <a href="/.auth/logout?post_logout_redirect_uri=/" class="btn-logout">Sign out</a>
       </div>
     </div>
   </footer>
@@ -3185,9 +3357,9 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       const resource = btn.dataset.resource;
       document.getElementById("approve-form").action = "/requests/" + reqId + "/approve";
       document.getElementById("approve-summary").textContent =
-        reqCode + " (" + requester + " → " + resource + ") talebini onaylamak üzeresiniz.";
+        reqCode + " (" + requester + " → " + resource + ") will be approved.";
       document.getElementById("decision_note").value = "";
-      document.getElementById("approve-modal").classList.add("open");
+      document.getElementById("approve-modal").showModal();
     }
 
     function openRejectModal(btn) {
@@ -3197,9 +3369,9 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       const resource = btn.dataset.resource;
       document.getElementById("reject-form").action = "/requests/" + reqId + "/reject";
       document.getElementById("reject-summary").textContent =
-        reqCode + " (" + requester + " → " + resource + ") talebini reddetmek için gerekçe belirtin.";
+        reqCode + " (" + requester + " → " + resource + ") requires a rejection reason.";
       document.getElementById("rejection_reason").value = "";
-      document.getElementById("reject-modal").classList.add("open");
+      document.getElementById("reject-modal").showModal();
     }
 
     function setRejectReason(text) {
@@ -3207,13 +3379,10 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     }
 
     function closeModals() {
-      document.getElementById("approve-modal").classList.remove("open");
-      document.getElementById("reject-modal").classList.remove("open");
+      document.getElementById("approve-modal").close();
+      document.getElementById("reject-modal").close();
     }
 
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") closeModals();
-    });
   </script>
 </body>
 </html>
