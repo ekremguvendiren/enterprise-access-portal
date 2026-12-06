@@ -217,7 +217,7 @@ TURKISH_TEXT = {
     "This action requires the approver or auditor role.": "Bu işlem için onay yetkilisi veya denetçi rolü gerekir.",
     "This role cannot submit access requests.": "Bu rol erişim talebi oluşturamaz.",
     "You cannot decide your own request.": "Kendi talebiniz hakkında karar veremezsiniz.",
-    "Governance overview": "Yönetişim özeti",
+    "Governance overview": "Erişim denetimi özeti",
     "Elevated or permanent requests awaiting review": "İnceleme bekleyen yüksek yetkili veya kalıcı talepler",
     "Estimated expirations in the next seven days": "Önümüzdeki yedi gün içinde tahmini bitişler",
     "Median decision time (minutes)": "Medyan karar süresi (dakika)",
