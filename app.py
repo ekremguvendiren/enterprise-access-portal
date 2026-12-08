@@ -64,6 +64,7 @@ SQL_MANAGED_IDENTITY = os.environ.get("AZURE_SQL_AUTH", "").lower() == "managed-
 DB_ENGINE = "azure-sql" if SQL_MANAGED_IDENTITY or all(
     value.strip() for value in AZURE_SQL_SETTINGS.values()
 ) else "sqlite"
+DEMO_MODE = os.environ.get("PORTAL_DEMO_MODE") == "1"
 APP_START_TIME = time.monotonic()
 
 logging.basicConfig(
@@ -1167,10 +1168,60 @@ def _init_azure_schema() -> str:
         db.close()
 
 
+def _seed_demo_requests(db: DatabaseConnection) -> None:
+    """Add one batch of fictional requests without sending notifications."""
+    prefix = "DEMO-ACCESS-"
+    if isinstance(db, AzureSqlConnection):
+        # Serialize the existence check and inserts across App Service workers.
+        db.execute("IF @@TRANCOUNT = 0 BEGIN TRANSACTION").close()
+        existing = db.execute(
+            "SELECT id FROM dbo.access_requests WITH (TABLOCKX, HOLDLOCK) WHERE request_code LIKE ?",
+            (prefix + "%",),
+        )
+    else:
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute(
+            "SELECT id FROM access_requests WHERE request_code LIKE ?", (prefix + "%",)
+        )
+    try:
+        seeded = existing.fetchone() is not None
+    finally:
+        existing.close()
+    if not seeded:
+        scenarios = (
+            ("Azure Key Vault", "Reader", "Review secret metadata for the deployment checklist."),
+            ("Microsoft Entra ID group", "Reader", "Validate pilot group membership for onboarding."),
+            ("Azure Subscription (Contributor)", "Contributor", "Configure monitoring in a sandbox resource group."),
+            ("Azure SQL / Storage account", "JIT / PIM", "Investigate a synthetic database performance alert."),
+            ("Azure DevOps / GitHub Enterprise", "Reader", "Review release evidence for the demo audit."),
+        )
+        for number in range(1, 21):
+            target, level, justification = scenarios[(number - 1) % len(scenarios)]
+            db.execute(
+                """
+                INSERT INTO access_requests (
+                    request_code, requester_email, target_system, resource_detail,
+                    access_level, duration, priority, justification, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"{prefix}{number:02d}", f"demo.requester{number:02d}@example.test",
+                    target, f"demo-resource-{number:02d}", level,
+                    DURATIONS[(number - 1) // len(scenarios)],
+                    PRIORITIES[(number - 1) % len(PRIORITIES)],
+                    f"[Demo] {justification}", STATUS_PENDING, _utc_now_iso(),
+                ),
+            ).close()
+    db.commit()
+
+
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or os.environ.get("SECRET_KEY")
 if DB_ENGINE == "sqlite":
     sqlite_secret = init_db_and_secret()
     app.secret_key = app.secret_key or sqlite_secret
+    if DEMO_MODE:
+        with app.app_context():
+            _seed_demo_requests(get_db())
 else:
     # Initialize before Flask opens its session. Retry transient failures on the next request.
     azure_schema_ready = False
@@ -1193,6 +1244,9 @@ else:
                     try:
                         azure_secret = _init_azure_schema()
                         app.secret_key = app.secret_key or azure_secret
+                        if DEMO_MODE:
+                            with app.app_context():
+                                _seed_demo_requests(get_db())
                         azure_schema_ready = True
                     except Exception as exc:
                         logger.warning("Azure SQL schema initialization failed (%s).", type(exc).__name__)
@@ -1754,6 +1808,7 @@ def _render_workspace(*, review_mode: bool):
         footer_label=FOOTER_LABEL,
         user=user,
         review_mode=review_mode,
+        demo_mode=DEMO_MODE,
         panel_endpoint="review_panel" if review_mode else "index",
         csrf_token=get_csrf_token(),
         active_tab=active_tab,
@@ -1864,7 +1919,7 @@ def approve_request(req_id: int):
     row = db.execute("SELECT * FROM access_requests WHERE id = ?", (req_id,)).fetchone()
     if not row:
         abort(404, description=tr("Request not found."))
-    if row["requester_email"].casefold() == user["email"].casefold():
+    if not DEMO_MODE and row["requester_email"].casefold() == user["email"].casefold():
         abort(403, description=tr("You cannot decide your own request."))
     current_status = _request_value("status", row["status"])
     if current_status != STATUS_PENDING:
@@ -2637,7 +2692,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                       </td>
                       {% if review_mode and user.is_approver %}
                         <td data-actions data-label="{{ tr('Actions') }}">
-                          {% if r.status == 'Pending' and r.requester_email|lower != user.email|lower %}
+                          {% if r.status == 'Pending' and (demo_mode or r.requester_email|lower != user.email|lower) %}
                             <div class="action-stack">
                               <button
                                 type="button"
@@ -2648,6 +2703,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                                 data-resource="{{ r.resource_detail }}"
                                 data-action="approve"
                               >{{ tr("Approve") }}</button>
+                              {% if r.requester_email|lower != user.email|lower %}
                               <button
                                 type="button"
                                 class="btn btn-reject"
@@ -2657,6 +2713,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                                 data-resource="{{ r.resource_detail }}"
                                 data-action="reject"
                               >{{ tr("Reject") }}</button>
+                              {% endif %}
                             </div>
                           {% endif %}
                         </td>

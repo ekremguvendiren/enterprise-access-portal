@@ -84,6 +84,34 @@ class PortalSecurityTests(unittest.TestCase):
         self.assertIn(b"Approved", detail.data)
         self.assertEqual(self.client.get("/audit/export/json", headers=identity("x@example.test", "Requester")).status_code, 403)
 
+    def test_demo_seeding_and_self_approval(self):
+        with portal.app.app_context():
+            db = portal.get_db()
+            portal._seed_demo_requests(db)
+            portal._seed_demo_requests(db)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM access_requests WHERE request_code LIKE 'DEMO-ACCESS-%'"
+            ).fetchone()[0], 20)
+
+        with patch.object(portal, "DEMO_MODE", True):
+            page = self.client.get("/", headers=self.requester)
+            token = csrf(page)
+            self.assertEqual(self.client.post("/requests", headers=self.requester, data={
+                "csrf_token": token,
+                "resource_detail": "demo-self-approval",
+                "justification": "Verify that demo self-approval works.",
+            }).status_code, 302)
+            queue = self.client.get("/onay?q=demo-self-approval", headers=self.requester)
+            self.assertIn(b'data-action="approve"', queue.data)
+            self.assertNotIn(b'data-action="reject"', queue.data)
+            export = self.client.get("/audit/export/json", headers=self.requester)
+            request_id = next(row["id"] for row in export.json if row["resource_detail"] == "demo-self-approval")
+            response = self.client.post(
+                f"/requests/{request_id}/approve", headers=self.requester,
+                data={"csrf_token": token}, follow_redirects=True,
+            )
+            self.assertIn(b"approved. Teams delivery:", response.data)
+
     def test_sql_resume_retries_only_connection_open(self):
         class DriverError(Exception):
             pass

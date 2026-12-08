@@ -66,7 +66,7 @@ Azure SQL outages return a database error from `/health` with HTTP 503. SQLite r
 
 ## Governance and security
 
-The portal supports Entra app roles for **Requester**, **Approver**, and **Auditor**. Approvers cannot decide their own requests. Auditors can read and export records and cannot make decisions, replay notifications, or submit requests unless also assigned a role that allows it. The request timeline shows recorded decisions and delivery outcomes. Role provisioning and PIM activation are separate Azure operations.
+The portal supports Entra app roles for **Requester**, **Approver**, and **Auditor**. Approvers cannot decide their own requests by default. Set `PORTAL_DEMO_MODE=1` in a demo environment to allow self-approval and load 20 fictional pending requests without sending notifications. Auditors can read and export records and cannot make decisions, replay notifications, or submit requests unless also assigned a role that allows it. The request timeline shows recorded decisions and delivery outcomes. Role provisioning and PIM activation are separate Azure operations.
 
 Store notification and database secrets in Azure App Service or Key Vault. The GitHub workflow uses a repository-and-branch-scoped Azure OIDC identity. Keep local databases, environment files, and publish profiles out of Git. [Report security issues privately](SECURITY.md).
 
