@@ -54,13 +54,32 @@ class PortalSecurityTests(unittest.TestCase):
         export = self.client.get("/audit/export/json", headers=self.auditor)
         self.assertEqual(export.status_code, 200)
         request_id = export.json[0]["id"]
+        requester_page = self.client.get("/?tab=teams", headers=self.reviewer)
+        self.assertIn(b"My access requests", requester_page.data)
+        self.assertIn(b'id="request-dialog"', requester_page.data)
+        self.assertNotIn(b"demo-resource", requester_page.data)
+        self.assertNotIn(b'id="approve-modal"', requester_page.data)
+        self.assertNotIn(b"Download CSV", requester_page.data)
+        self.assertEqual(self.client.get("/onay", headers=identity("x@example.test", "Requester")).status_code, 403)
+
+        reviewer_page = self.client.get("/onay", headers=self.reviewer)
+        self.assertIn(b"Request queue", reviewer_page.data)
+        self.assertIn(b"demo-resource", reviewer_page.data)
+        self.assertIn(b'data-action="approve"', reviewer_page.data)
+        self.assertNotIn(b'id="request-dialog"', reviewer_page.data)
+        self.assertIn(b'action="/onay"', reviewer_page.data)
+        teams = self.client.get("/onay?tab=teams", headers=self.reviewer)
+        self.assertIn(f"/onay?request_id={request_id}".encode(), teams.data)
         review = f"/requests/{request_id}/approve"
         self.assertEqual(self.client.post(review, headers=self.requester, data={"csrf_token": token}).status_code, 403)
         self.assertEqual(self.client.post(review, headers=self.auditor, data={"csrf_token": token}).status_code, 403)
         self.assertEqual(self.client.post("/requests", headers=self.auditor, data={"csrf_token": token}).status_code, 403)
         self.assertEqual(self.client.post(review, headers=self.reviewer).status_code, 400)
-        self.assertEqual(self.client.post(review, headers=self.reviewer, data={"csrf_token": token}).status_code, 302)
-        detail = self.client.get(f"/?request_id={request_id}", headers=self.auditor)
+        decision = self.client.post(review, headers=self.reviewer, data={"csrf_token": token})
+        self.assertEqual(decision.status_code, 302)
+        self.assertTrue(decision.location.startswith("/onay"))
+        detail = self.client.get(f"/onay?request_id={request_id}", headers=self.auditor)
+        self.assertNotIn(b'id="approve-modal"', detail.data)
         self.assertIn(b"Audit timeline", detail.data)
         self.assertIn(b"Approved", detail.data)
         self.assertEqual(self.client.get("/audit/export/json", headers=identity("x@example.test", "Requester")).status_code, 403)
@@ -96,14 +115,15 @@ class PortalSecurityTests(unittest.TestCase):
             self.assertEqual(health.json["database"]["status"], "error")
 
     def test_theme_switch_preserves_session_and_csrf(self):
-        page = self.client.get("/", headers=self.reviewer)
+        page = self.client.get("/onay", headers=self.reviewer)
         for theme in ("dark", "light"):
             update = self.client.post("/preferences", headers=self.reviewer, data={
-                "csrf_token": csrf(page), "theme": theme, "locale": "tr", "tab": "requests",
+                "csrf_token": csrf(page), "theme": theme, "locale": "tr", "tab": "requests", "panel": "review",
             }, follow_redirects=True)
             self.assertEqual(update.status_code, 200)
             self.assertIn(f'data-theme="{theme}"'.encode(), update.data)
             self.assertIn(b'lang="tr"', update.data)
+            self.assertEqual(update.request.path, "/onay")
             page = update
 
     def test_hosted_identity_and_response_headers(self):

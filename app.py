@@ -212,6 +212,8 @@ TURKISH_TEXT = {
     "Cloud access management": "Bulut erişim yönetimi",
     "Skip to content": "İçeriğe geç",
     "Approver": "Onay yetkilisi",
+    "Approval workspace": "Onay paneli",
+    "Requester workspace": "Talep paneli",
     "Auditor": "Denetçi",
     "A portal application role is required.": "Portal uygulama rolü gerekli.",
     "This action requires the approver or auditor role.": "Bu işlem için onay yetkilisi veya denetçi rolü gerekir.",
@@ -809,7 +811,7 @@ def dispatch_email_notification(request_code: str, event_type: str) -> str:
         message["To"] = recipient
         message.set_content(
             f"Access request {request_code}: {event}.\n"
-            f"Open the portal to review the request: {_portal_base_url()}\n"
+            f"Open the portal to review the request: {_portal_base_url()}{url_for('review_panel')}\n"
         )
         with smtplib.SMTP("smtp.gmail.com", 587, timeout=5) as smtp:
             smtp.starttls(context=ssl.create_default_context())
@@ -1368,7 +1370,7 @@ def _record_event_and_dispatch(
         event_type=event_type,
         req_row=req_row,
         actor_email=actor_email,
-        portal_url=_portal_base_url(),
+        portal_url=_portal_base_url() + url_for("review_panel", request_id=req_row["id"]),
     )
     db.execute(
         """
@@ -1638,8 +1640,12 @@ def set_preferences():
         session["locale"] = locale
     if theme in {"light", "dark"}:
         session["theme"] = theme
+    panel_endpoint = "index"
+    if request.form.get("panel") == "review" and get_current_user()["can_review"]:
+        panel_endpoint = "review_panel"
     return redirect(url_for(
-        "index",
+        panel_endpoint,
+        request_id=request.form.get("request_id", type=int),
         tab=request.form.get("tab", "requests"),
         status=request.form.get("status", "All"),
         q=request.form.get("q", ""),
@@ -1648,17 +1654,27 @@ def set_preferences():
 
 @app.route("/", methods=["GET"])
 def index():
+    return _render_workspace(review_mode=False)
+
+
+@app.get("/onay")
+@auditor_required
+def review_panel():
+    return _render_workspace(review_mode=True)
+
+
+def _render_workspace(*, review_mode: bool):
     user = get_current_user()
     db = get_db()
 
     requested_tab = request.args.get("tab", "requests").strip()
-    allowed_tabs = {"requests", "teams", "architecture"} if user["can_review"] else {"requests"}
+    allowed_tabs = {"requests", "teams", "architecture"} if review_mode else {"requests"}
     active_tab = requested_tab if requested_tab in allowed_tabs else "requests"
 
     status_filter = _request_value("status", request.args.get("status", "All").strip())
     search_query = request.args.get("q", "").strip()
 
-    if user["can_review"]:
+    if review_mode:
         base_rows = db.execute(
             "SELECT * FROM access_requests ORDER BY id DESC"
         ).fetchall()
@@ -1710,8 +1726,8 @@ def index():
         ).fetchall()
         events = [_event_view(row) for row in event_rows]
 
-    arch_status = _collect_architecture_status(user) if user["can_review"] else {}
-    overview = _management_overview(all_requests) if user["can_review"] and active_tab == "requests" else {}
+    arch_status = _collect_architecture_status(user) if active_tab == "architecture" else {}
+    overview = _management_overview(all_requests) if review_mode and active_tab == "requests" else {}
     request_id = request.args.get("request_id", type=int)
     timeline_request = next((row for row in all_requests if row["id"] == request_id), None)
     timeline = []
@@ -1720,7 +1736,7 @@ def index():
             "SELECT * FROM event_logs WHERE request_id = ? ORDER BY id",
             (request_id,),
         ).fetchall()]
-        if not user["can_review"]:
+        if not review_mode:
             for event in timeline:
                 event.pop("webhook_display_detail", None)
 
@@ -1737,6 +1753,8 @@ def index():
         app_subtitle=APP_SUBTITLE,
         footer_label=FOOTER_LABEL,
         user=user,
+        review_mode=review_mode,
+        panel_endpoint="review_panel" if review_mode else "index",
         csrf_token=get_csrf_token(),
         active_tab=active_tab,
         compose=request.args.get("compose") == "1",
@@ -1851,7 +1869,7 @@ def approve_request(req_id: int):
     current_status = _request_value("status", row["status"])
     if current_status != STATUS_PENDING:
         flash(tr("{code} is already {status}.", code=row["request_code"], status=tr(current_status).lower()), "error")
-        return redirect(url_for("index", tab="requests"))
+        return redirect(url_for("review_panel", tab="requests"))
 
     decision_note = request.form.get("decision_note", "").strip()[:500] or None
     decision_at = _utc_now_iso()
@@ -1866,7 +1884,7 @@ def approve_request(req_id: int):
     )
     if decision.rowcount != 1:
         flash(tr("Someone else already updated this request. Refresh to view the latest status."), "error")
-        return redirect(url_for("index", tab="requests"))
+        return redirect(url_for("review_panel", tab="requests"))
 
 
     updated_row = dict(
@@ -1885,7 +1903,7 @@ def approve_request(req_id: int):
         tr("{code} approved. Teams delivery: {status}.", code=updated_row["request_code"], status=_webhook_label(webhook_status)),
         "success",
     )
-    return redirect(url_for("index", tab="requests"))
+    return redirect(url_for("review_panel", tab="requests"))
 
 
 @app.route("/requests/<int:req_id>/reject", methods=["POST"])
@@ -1903,12 +1921,12 @@ def reject_request(req_id: int):
     current_status = _request_value("status", row["status"])
     if current_status != STATUS_PENDING:
         flash(tr("{code} is already {status}.", code=row["request_code"], status=tr(current_status).lower()), "error")
-        return redirect(url_for("index", tab="requests"))
+        return redirect(url_for("review_panel", tab="requests"))
 
     rejection_reason = request.form.get("rejection_reason", "").strip()[:600]
     if not rejection_reason or len(rejection_reason) < 5:
         flash(tr("Enter a rejection reason of at least five characters."), "error")
-        return redirect(url_for("index", tab="requests"))
+        return redirect(url_for("review_panel", tab="requests"))
 
     decision_at = _utc_now_iso()
     decision = db.execute(
@@ -1921,7 +1939,7 @@ def reject_request(req_id: int):
     )
     if decision.rowcount != 1:
         flash(tr("Someone else already updated this request. Refresh to view the latest status."), "error")
-        return redirect(url_for("index", tab="requests"))
+        return redirect(url_for("review_panel", tab="requests"))
 
 
     updated_row = dict(
@@ -1940,7 +1958,7 @@ def reject_request(req_id: int):
         tr("{code} rejected. Teams delivery: {status}.", code=updated_row["request_code"], status=_webhook_label(webhook_status)),
         "success",
     )
-    return redirect(url_for("index", tab="requests"))
+    return redirect(url_for("review_panel", tab="requests"))
 
 
 @app.route("/events/<int:event_id>/replay", methods=["POST"])
@@ -1966,7 +1984,7 @@ def replay_event_webhook(event_id: int):
     db.commit()
 
     flash(tr("{code} Teams delivery: {status}", code=ev["request_code"], status=_webhook_label(webhook_status)), "success")
-    return redirect(url_for("index", tab="teams"))
+    return redirect(url_for("review_panel", tab="teams"))
 
 
 # ---------------------------------------------------------------------------
@@ -2286,6 +2304,8 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         <form class="preferences" method="POST" action="{{ url_for('set_preferences') }}">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="tab" value="{{ active_tab }}">
+          {% if review_mode %}<input type="hidden" name="panel" value="review">{% endif %}
+          {% if timeline_request %}<input type="hidden" name="request_id" value="{{ timeline_request.id }}">{% endif %}
           <input type="hidden" name="status" value="{{ status_filter }}">
           <input type="hidden" name="q" value="{{ search_query }}">
           <label class="sr-only" for="locale">{{ tr("Language") }}</label>
@@ -2313,19 +2333,20 @@ PORTAL_HTML = r"""<!DOCTYPE html>
 
   <nav class="tabbar-wrap" aria-label="{{ tr('Portal navigation') }}">
     <div class="tabbar">
-      <a href="{{ url_for('index', tab='requests') }}" class="tab-link {% if active_tab == 'requests' %}active{% endif %}" {% if active_tab == 'requests' %}aria-current="page"{% endif %}>
+      <a href="{{ url_for(panel_endpoint, tab='requests') }}" class="tab-link {% if active_tab == 'requests' %}active{% endif %}" {% if active_tab == 'requests' %}aria-current="page"{% endif %}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="5" y="4" width="14" height="16" rx="2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
-        {{ tr("Requests") }}
+        {{ tr("Approval workspace" if review_mode else "Requests") }}
       </a>
-      {% if user.can_review %}
-        <a href="{{ url_for('index', tab='teams') }}" class="tab-link {% if active_tab == 'teams' %}active{% endif %}" {% if active_tab == 'teams' %}aria-current="page"{% endif %}>
+      {% if review_mode %}
+        <a href="{{ url_for(panel_endpoint, tab='teams') }}" class="tab-link {% if active_tab == 'teams' %}active{% endif %}" {% if active_tab == 'teams' %}aria-current="page"{% endif %}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M5 6h14v10h-7l-4 3v-3H5zM8 10h8M8 13h5"/></svg>
           {{ tr("Teams activity") }}
         </a>
-        <a href="{{ url_for('index', tab='architecture') }}" class="tab-link {% if active_tab == 'architecture' %}active{% endif %}" {% if active_tab == 'architecture' %}aria-current="page"{% endif %}>
+        <a href="{{ url_for(panel_endpoint, tab='architecture') }}" class="tab-link {% if active_tab == 'architecture' %}active{% endif %}" {% if active_tab == 'architecture' %}aria-current="page"{% endif %}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="9" y="3" width="6" height="6" rx="1"/><rect x="3" y="15" width="6" height="6" rx="1"/><rect x="15" y="15" width="6" height="6" rx="1"/><path d="M12 9v3m-6 3v-3h12v3"/></svg>
           {{ tr("Architecture") }}
         </a>
+        <a href="{{ url_for('index') }}" class="tab-link">{{ tr("Requester workspace") }}</a>
       {% endif %}
     </div>
   </nav>
@@ -2345,11 +2366,11 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     {% if active_tab == 'requests' %}
       <section class="workspace-header" aria-labelledby="workspace-title">
         <div>
-          <h2 id="workspace-title">{{ tr('Access requests' if user.can_review else 'My access requests') }}</h2>
-          <p>{{ tr('Review requests and manage decisions across your organization.' if user.can_review
+          <h2 id="workspace-title">{{ tr('Access requests' if review_mode else 'My access requests') }}</h2>
+          <p>{{ tr('Review requests and manage decisions across your organization.' if review_mode
                  else 'Request access to cloud resources and track your approvals.') }}</p>
         </div>
-        {% if user.can_request %}
+        {% if not review_mode and user.can_request %}
         <button class="btn workspace-action" type="button" id="new-request-button">
           <span aria-hidden="true">+</span> {{ tr("New request") }}
         </button>
@@ -2384,6 +2405,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         </div>
       </section>
 
+      {% if not review_mode and user.can_request %}
       <dialog class="request-dialog" id="request-dialog" aria-labelledby="composer-title">
         <div class="card-header">
           <h2 class="card-title" id="composer-title">{{ tr("New access request") }}</h2>
@@ -2468,8 +2490,10 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         composer.querySelectorAll("[data-close-composer]").forEach((button) => {
           button.addEventListener("click", () => composer.close());
         });
-        {% if compose and user.can_request %}composer.showModal();{% endif %}
+        {% if compose %}composer.showModal();{% endif %}
       </script>
+
+      {% endif %}
 
       {% if overview %}
         <section class="card oversight" aria-labelledby="oversight-title">
@@ -2486,14 +2510,14 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         <section class="card oversight" id="request-timeline" aria-labelledby="timeline-title">
           <div class="card-header">
             <h2 id="timeline-title" class="card-title">{{ tr("Audit timeline") }} · {{ timeline_request.request_code }}</h2>
-            <a class="btn btn-secondary" href="{{ url_for('index', status=status_filter, q=search_query) }}">{{ tr("Close") }}</a>
+            <a class="btn btn-secondary" href="{{ url_for(panel_endpoint, status=status_filter, q=search_query) }}">{{ tr("Close") }}</a>
           </div>
           {% if timeline %}
             <ol class="timeline-list">
               {% for event in timeline %}
                 <li>
                   <strong>{{ event.event_label }}</strong> · {{ event.created_at }}
-                  {% if user.can_review %}<span class="sub-text">{{ event.actor_email }} · Teams: {{ event.webhook_label }} · {{ tr("Email") }}: {{ event.email_label }}</span>{% endif %}
+                  {% if review_mode %}<span class="sub-text">{{ event.actor_email }} · Teams: {{ event.webhook_label }} · {{ tr("Email") }}: {{ event.email_label }}</span>{% endif %}
                 </li>
               {% endfor %}
             </ol>
@@ -2507,8 +2531,8 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       <section class="workspace-grid" aria-labelledby="request-list-title">
         <div class="card">
           <div class="card-header request-list-header">
-            <h2 class="card-title" id="request-list-title">{{ tr('Request queue' if user.can_review else 'Request history') }}</h2>
-            {% if user.can_review %}
+            <h2 class="card-title" id="request-list-title">{{ tr('Request queue' if review_mode else 'Request history') }}</h2>
+            {% if review_mode %}
               <details class="export-menu">
                 <summary class="btn btn-secondary">{{ tr("Export audit data") }}</summary>
                 <div class="export-options" aria-label="{{ tr('Download all requests') }}">
@@ -2523,12 +2547,12 @@ PORTAL_HTML = r"""<!DOCTYPE html>
             <div class="filter-pills">
               {% for st in ['All', 'Pending', 'Approved', 'Rejected'] %}
                 <a
-                  href="{{ url_for('index', tab='requests', status=st, q=search_query) }}"
+                  href="{{ url_for(panel_endpoint, tab='requests', status=st, q=search_query) }}"
                   class="pill {% if status_filter == st %}active{% endif %}"
                 >{{ tr(st) }}</a>
               {% endfor %}
             </div>
-            <form class="search-form" method="GET" action="{{ url_for('index') }}">
+            <form class="search-form" method="GET" action="{{ url_for(panel_endpoint) }}">
               <input type="hidden" name="tab" value="requests" />
               <input type="hidden" name="status" value="{{ status_filter }}" />
               <input
@@ -2553,7 +2577,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                     <th scope="col">{{ tr("Resource and access") }}</th>
                     <th scope="col">{{ tr("Business justification") }}</th>
                     <th scope="col">{{ tr("Decision") }}</th>
-                    {% if user.is_approver %}
+                    {% if review_mode and user.is_approver %}
                       <th scope="col">{{ tr("Actions") }}</th>
                     {% endif %}
                   </tr>
@@ -2562,7 +2586,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                   {% for r in requests_list %}
                     <tr>
                       <td data-label="{{ tr('Request') }}">
-                        <a class="req-code" href="{{ url_for('index', request_id=r.id, status=status_filter, q=search_query) }}#request-timeline">{{ r.request_code }}</a>
+                        <a class="req-code" href="{{ url_for(panel_endpoint, request_id=r.id, status=status_filter, q=search_query) }}#request-timeline">{{ r.request_code }}</a>
                         <span class="sub-text mono">{{ r.created_at }}</span>
                       </td>
                       <td data-label="{{ tr('Requester') }}">
@@ -2611,7 +2635,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
                           </div>
                         {% endif %}
                       </td>
-                      {% if user.is_approver %}
+                      {% if review_mode and user.is_approver %}
                         <td data-actions data-label="{{ tr('Actions') }}">
                           {% if r.status == 'Pending' and r.requester_email|lower != user.email|lower %}
                             <div class="action-stack">
@@ -2650,7 +2674,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         </div>
       </section>
 
-    {% elif active_tab == 'teams' and user.can_review %}
+    {% elif active_tab == 'teams' and review_mode %}
       <section class="workspace-header">
         <div><h2>{{ tr("Teams activity") }}</h2></div>
       </section>
@@ -2713,7 +2737,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
               <button type="button" id="copy-json-btn" {% if not events %}disabled{% endif %} class="btn btn-secondary" data-action="copy" style="padding:6px 12px; font-size:0.78rem;">
                 {{ tr("Copy JSON") }}
               </button>
-              {% if user.is_approver %}
+              {% if review_mode and user.is_approver %}
               <form id="replay-form" method="POST" action="" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <button type="submit" {% if not events %}disabled{% endif %} class="btn btn-secondary" style="padding:6px 12px; font-size:0.78rem;">
@@ -2857,7 +2881,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
         }
       </script>
 
-    {% elif active_tab == 'architecture' and user.can_review %}
+    {% elif active_tab == 'architecture' and review_mode %}
       <section class="workspace-header">
         <div><h2>{{ tr("Azure architecture") }}</h2></div>
       </section>
@@ -2930,6 +2954,7 @@ PORTAL_HTML = r"""<!DOCTYPE html>
     {% endif %}
   </main>
 
+  {% if review_mode and user.is_approver and active_tab == "requests" %}
   <!-- Approval dialog -->
   <dialog class="decision-dialog" id="approve-modal" aria-labelledby="approve-modal-title">
     <div class="modal-card">
@@ -2982,6 +3007,8 @@ PORTAL_HTML = r"""<!DOCTYPE html>
       </form>
     </div>
   </dialog>
+
+  {% endif %}
 
   <!-- Footer -->
   <footer class="footer">
